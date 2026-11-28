@@ -1,103 +1,15 @@
+import base64
+import json
 import os
 import re
-from datetime import datetime, timezone, timedelta
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-import httpx
+from google import genai
+from google.genai import types
 
 app = FastAPI()
 
-PORTAL_URL = "https://sprixportal.jp"
-EGYPT_TZ = timezone(timedelta(hours=2))
-
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "ar,en-US;q=0.9,en;q=0.8,ja;q=0.7",
-}
-
-KEYWORDS = (
-    "api", "auth", "login", "signin", "sign-in", "token",
-    "session", "oauth", "sso", "student", "user", "spx", "qureo", "egy", "portal"
-)
-IGNORE_DOMAINS = (
-    "w3.org", "fonts.googleapis.com", "fonts.gstatic.com",
-    "schema.org", "mozilla.org", "reactjs.org", "vuejs.org", "gstatic.com"
-)
-
-
-class DeepInspector(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.in_title = False
-        self.title = ""
-        self.links = []
-        self.scripts = []
-        self.forms = []
-        self._current_form = None
-        self.inputs_all = []
-
-    def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
-        a = {k.lower(): (v or "") for k, v in attrs}
-        if tag == "title":
-            self.in_title = True
-        elif tag == "a" and a.get("href"):
-            self.links.append(a["href"])
-        elif tag == "script" and a.get("src"):
-            self.scripts.append(a["src"])
-        elif tag == "form":
-            self._current_form = {
-                "action": a.get("action", ""),
-                "method": (a.get("method", "post") or "post").upper(),
-                "inputs": [],
-            }
-            self.forms.append(self._current_form)
-        elif tag == "input":
-            inp = {
-                "name": a.get("name", ""),
-                "type": (a.get("type", "text") or "text").lower(),
-                "value": a.get("value", ""),
-                "id": a.get("id", ""),
-            }
-            self.inputs_all.append(inp)
-            if self._current_form is not None:
-                self._current_form["inputs"].append(inp)
-
-    def handle_endtag(self, tag):
-        tag = tag.lower()
-        if tag == "title":
-            self.in_title = False
-        elif tag == "form":
-            self._current_form = None
-
-    def handle_data(self, data):
-        if self.in_title:
-            self.title += data.strip()
-
-
-def now_str():
-    return datetime.now(EGYPT_TZ).strftime("%H:%M:%S")
-
-
-def extract_endpoints(text: str):
-    urls = set()
-    for u in re.findall(r'https?://[a-zA-Z0-9._:/?&=%~+-]{6,160}', text):
-        if not any(d in u for d in IGNORE_DOMAINS):
-            urls.add(u.rstrip(".,;'\")}]"))
-
-    paths = set()
-    for p in re.findall(r'["\'](/[a-zA-Z0-9_./:-]{2,90})["\']', text):
-        low = p.lower()
-        if any(k in low for k in KEYWORDS):
-            paths.add(p)
-
-    return sorted(urls)[:30], sorted(paths)[:30]
-
-
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
@@ -107,54 +19,71 @@ HTML_PAGE = """<!DOCTYPE html>
   * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
   body { background: #0a0c16; color: #e2e8f0; margin: 0; padding: 16px; min-height: 100vh; }
   .container { max-width: 520px; margin: 0 auto; }
-  .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
   .brand { font-weight: 800; font-size: 18px; letter-spacing: 1px; color: #fff; }
-  .badge { background: #171a2d; border: 1px solid #2b2f4a; color: #a5b4fc; padding: 6px 14px; border-radius: 999px; font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .badge { background: #171a2d; border: 1px solid #2b2f4a; color: #a5b4fc; padding: 6px 12px; border-radius: 999px; font-size: 12px; display: flex; align-items: center; gap: 6px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #7c3aed; }
-  .hero h1 { font-size: 24px; margin: 8px 0; color: #fff; }
-  .hero p { font-size: 13px; color: #94a3b8; line-height: 1.6; margin: 0 0 18px; }
+  .dot.ok { background: #22c55e; }
+  .dot.err { background: #ef4444; }
+  .hero h1 { font-size: 22px; margin: 6px 0; color: #fff; }
+  .hero p { font-size: 13px; color: #94a3b8; line-height: 1.6; margin: 0 0 16px; }
   .card { background: #121526; border: 1px solid #22263f; border-radius: 16px; padding: 18px; margin-bottom: 16px; }
-  .card-title { font-weight: 700; font-size: 16px; margin-bottom: 4px; color: #fff; }
-  .card-sub { font-size: 12px; color: #808ca3; margin-bottom: 16px; }
-  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 18px; }
+  .card-title { font-weight: 700; font-size: 15px; margin-bottom: 4px; color: #fff; }
+  .card-sub { font-size: 12px; color: #808ca3; margin-bottom: 14px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
   .step-pill { background: #191d34; border: 1px solid #282d4a; border-radius: 10px; padding: 8px 4px; text-align: center; font-size: 12px; color: #94a3b8; }
   .step-pill.active { background: #26204d; border-color: #7c3aed; color: #fff; font-weight: 700; }
-  .option-card { background: #161a2e; border: 1px solid #262b46; border-radius: 12px; padding: 16px; margin-bottom: 10px; cursor: pointer; transition: 0.2s; }
+  .option-card { background: #161a2e; border: 1px solid #262b46; border-radius: 12px; padding: 14px; margin-bottom: 10px; cursor: pointer; transition: 0.2s; }
   .option-card.selected { border-color: #7c3aed; background: #1e1b3a; }
   .option-card h3 { margin: 0 0 4px; font-size: 15px; color: #fff; display: flex; align-items: center; justify-content: space-between; }
   .option-card span { font-size: 12px; color: #94a3b8; }
   .lang-tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #26204d; color: #c4b5fd; font-weight: 700; }
-  input { width: 100%; background: #0d101d; border: 1px solid #282e4a; color: #fff; padding: 12px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; outline: none; }
+  input { width: 100%; background: #0d101d; border: 1px solid #282e4a; color: #fff; padding: 11px 12px; border-radius: 10px; margin-bottom: 10px; font-size: 14px; outline: none; }
   input:focus { border-color: #7c3aed; }
-  .btn { width: 100%; background: linear-gradient(90deg, #6366f1, #7c3aed); color: #fff; border: none; padding: 13px; border-radius: 12px; font-size: 14px; font-weight: 700; cursor: pointer; margin-top: 6px; }
-  .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .ltr { direction: ltr; text-align: left; }
+  .btn { width: 100%; background: linear-gradient(90deg, #6366f1, #7c3aed); color: #fff; border: none; padding: 12px; border-radius: 12px; font-size: 14px; font-weight: 700; cursor: pointer; margin-top: 6px; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-secondary { background: #1e2238; color: #cbd5e1; margin-top: 8px; }
+  .btn-danger { background: #991b1b; color: #fff; margin-top: 8px; display: none; }
+  .btn-inline { width: auto; white-space: nowrap; margin: 0 0 10px; padding: 11px 14px; }
   .step-panel { display: none; }
   .step-panel.active { display: block; }
   .progress-track { width: 100%; height: 6px; background: #1f243d; border-radius: 99px; overflow: hidden; margin: 12px 0; }
   .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #a855f7); transition: width 0.4s; }
   .log-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-  .log-box { background: #090b14; border: 1px solid #1e2238; border-radius: 10px; padding: 12px; height: 220px; overflow-y: auto; font-family: monospace; font-size: 12px; color: #a5b4fc; line-height: 1.7; }
+  .log-box { background: #090b14; border: 1px solid #1e2238; border-radius: 10px; padding: 12px; height: 240px; overflow-y: auto; font-family: monospace; font-size: 12px; color: #a5b4fc; line-height: 1.7; }
   .small-btn { background: #1e2238; border: 1px solid #2e3454; color: #cbd5e1; padding: 4px 10px; border-radius: 8px; font-size: 11px; cursor: pointer; }
   .url-text { font-size: 11px; color: #64748b; direction: ltr; text-align: left; word-break: break-all; }
+  .bridge-status { font-size: 12px; margin-top: -2px; color: #94a3b8; }
 </style>
 </head>
 <body>
 <div class="container">
   <div class="topbar">
     <div class="brand">MOOSAMA-10</div>
-    <div class="badge"><span class="dot"></span><span id="topBadge">جاهز للبدء</span></div>
+    <div class="badge"><span class="dot" id="topDot"></span><span id="topBadge">جاهز للبدء</span></div>
   </div>
 
   <div class="hero">
-    <div style="font-size:12px;color:#818cf8;">لوحة التحكم</div>
+    <div style="font-size:12px;color:#818cf8;">لوحة التحكم السحابية</div>
     <h1>شغّل الحل التلقائي وسيب الباقي عليه</h1>
-    <p>يسجل الدخول عبر بوابة Sprix، يفتح النشاط التالي، يطابق السؤال من قاعدة الإجابات أو الذكاء الاصطناعي، ويكمل الدروس والاختبارات.</p>
+    <p>متصل بمحرك Gemini AI على Vercel وبمتصفح Playwright الحقيقي على Termux لفتح الدروس وحل أسئلة وأكواد Python وJava والثقافة المالية تلقائياً.</p>
+  </div>
+
+  <div class="card">
+    <div class="card-title">ربط جسر Termux (Playwright)</div>
+    <div class="card-sub">الصق رابط Cloudflare Tunnel الظاهر في Termux ثم اضغط فحص.</div>
+    <div class="row">
+      <input type="url" id="bridgeUrl" class="ltr" placeholder="https://xxxx.trycloudflare.com">
+      <button class="btn btn-inline" onclick="checkBridge()">فحص</button>
+    </div>
+    <div class="bridge-status" id="bridgeStatus">لم يتم فحص الاتصال بعد.</div>
   </div>
 
   <div class="card">
     <div class="card-title">بيانات الدخول والإعدادات</div>
-    <div class="card-sub">تُستخدم داخل الجلسة فقط ولا تُحفظ على السيرفر.</div>
+    <div class="card-sub">تُرسل مباشرة لجسر المتصفح الخاص بك ولا تُحفظ على أي سيرفر.</div>
 
     <div class="steps">
       <div class="step-pill active" id="pill1">1 السنة</div>
@@ -165,10 +94,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="step-panel active" id="step1">
       <div class="option-card selected" onclick="selectOpt('year','أولى ثانوي',this)">
-        <h3>أولى ثانوي</h3><span>بنك إجابات ومنهج السنة الأولى</span>
+        <h3>أولى ثانوي</h3><span>منهج السنة الأولى</span>
       </div>
       <div class="option-card" onclick="selectOpt('year','تانية ثانوي',this)">
-        <h3>تانية ثانوي</h3><span>بنك إجابات ومنهج السنة الثانية</span>
+        <h3>تانية ثانوي</h3><span>منهج السنة الثانية</span>
       </div>
       <button class="btn" onclick="goStep(2)">التالي: عام ولا لغات &lt;</button>
     </div>
@@ -194,17 +123,18 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="step-panel" id="step4">
       <div class="option-card selected" onclick="selectSubject('البرمجة — بايثون','python',this)">
         <h3><span>البرمجة (بايثون)</span><span class="lang-tag">Python</span></h3>
-        <span>حل دروس وأنشطة وأكواد لغة Python تلقائياً</span>
+        <span>فتح QUREO وحل دروس وأكواد Python تلقائياً</span>
       </div>
       <div class="option-card" onclick="selectSubject('البرمجة — جافا','java',this)">
         <h3><span>البرمجة (جافا)</span><span class="lang-tag">Java</span></h3>
-        <span>حل دروس وأنشطة وأكواد لغة Java تلقائياً</span>
+        <span>فتح QUREO وحل دروس وأكواد Java تلقائياً</span>
       </div>
-      <div class="option-card" onclick="selectSubject('الثقافة المالية','none',this)">
+      <div class="option-card" onclick="selectSubject('الثقافة المالية','finance',this)">
         <h3><span>الثقافة المالية</span><span class="lang-tag">مالية</span></h3>
-        <span>حل دروس وأنشطة الثقافة المالية تلقائياً</span>
+        <span>فتح Learning Square وحل الثقافة المالية تلقائياً</span>
       </div>
       <button class="btn" id="startBtn" onclick="startBot()">ابدأ الحل التلقائي الآن</button>
+      <button class="btn btn-danger" id="stopBtn" onclick="stopBot()">إيقاف الجلسة الآن</button>
       <button class="btn btn-secondary" onclick="goStep(3)">رجوع</button>
     </div>
   </div>
@@ -213,14 +143,14 @@ HTML_PAGE = """<!DOCTYPE html>
     <div style="display:flex;justify-content:space-between;align-items:center;">
       <div>
         <div style="font-size:11px;color:#94a3b8;">المرحلة الحالية</div>
-        <div id="phaseText" style="font-weight:700;margin-top:4px;">مش هتبدأ أي جلسة لسه</div>
+        <div id="phaseText" style="font-weight:700;margin-top:4px;">في انتظار بدء الجلسة</div>
       </div>
       <div class="badge" id="phaseBadge">جاهز</div>
     </div>
     <div class="progress-track"><div class="progress-fill" id="progressBar"></div></div>
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <span id="actCount" style="font-size:12px;color:#94a3b8;">0 نشاط مفتوح</span>
-      <span id="targetUrl" class="url-text">https://sprixportal.jp</span>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <span id="actCount" style="font-size:12px;color:#94a3b8;">0 خطوة منفذة</span>
+      <span id="targetUrl" class="url-text">https://me-portal.qureo.education/</span>
     </div>
   </div>
 
@@ -228,7 +158,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="log-header">
       <div>
         <div class="card-title" style="margin:0;">سجل التنفيذ المباشر</div>
-        <div style="font-size:11px;color:#808ca3;">كل ما يفعله البوت خطوة بخطوة</div>
+        <div style="font-size:11px;color:#808ca3;">بث حي لكل خطوة ينفذها المتصفح</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <label style="font-size:11px;color:#cbd5e1;"><input type="checkbox" id="autoScroll" checked style="width:auto;margin:0 4px;">تمرير تلقائي</label>
@@ -246,7 +176,21 @@ let formData = {
   subject: 'البرمجة — بايثون',
   language: 'python'
 };
-let logs = [];
+let pollTimer = null;
+
+window.onload = () => {
+  const saved = localStorage.getItem('moosama_bridge_url');
+  if (saved) {
+    document.getElementById('bridgeUrl').value = saved;
+    checkBridge();
+  }
+};
+
+function cleanBridgeUrl() {
+  const raw = document.getElementById('bridgeUrl').value.trim().replace(/\/+$/, '');
+  if (raw) localStorage.setItem('moosama_bridge_url', raw);
+  return raw;
+}
 
 function selectOpt(key, val, el) {
   formData[key] = val;
@@ -259,6 +203,8 @@ function selectSubject(subjectVal, langVal, el) {
   formData.language = langVal;
   el.parentElement.querySelectorAll('.option-card').forEach(c => c.classList.remove('selected'));
   el.classList.add('selected');
+  document.getElementById('targetUrl').innerText =
+    langVal === 'finance' ? 'https://egy.app.spx-learning-square.com/login' : 'https://me-portal.qureo.education/';
 }
 
 function goStep(n) {
@@ -268,24 +214,70 @@ function goStep(n) {
   document.getElementById('pill' + n).classList.add('active');
 }
 
-function renderLogs() {
+function setLogs(lines) {
   const box = document.getElementById('logBox');
-  box.innerHTML = logs.length ? logs.map(l => `<div>${l}</div>`).join('') : 'في انتظار بدء الجلسة...';
+  box.innerHTML = lines && lines.length ? lines.map(l => `<div>${l}</div>`).join('') : 'في انتظار بدء الجلسة...';
   if (document.getElementById('autoScroll').checked) box.scrollTop = box.scrollHeight;
 }
 
-function addLocalLog(msg) {
-  const t = new Date().toTimeString().split(' ')[0];
-  logs.push(`[${t}] ${msg}`);
-  renderLogs();
+function clearLogs() {
+  setLogs([]);
 }
 
-function clearLogs() {
-  logs = [];
-  renderLogs();
+async function checkBridge() {
+  const url = cleanBridgeUrl();
+  const st = document.getElementById('bridgeStatus');
+  const dot = document.getElementById('topDot');
+  if (!url) {
+    st.innerText = 'الصق رابط trycloudflare.com أولاً.';
+    return false;
+  }
+  st.innerText = 'جاري فحص الاتصال بالجسر...';
+  try {
+    const res = await fetch(url + '/health');
+    const data = await res.json();
+    if (data.ok) {
+      st.style.color = '#4ade80';
+      st.innerText = 'متصل بجسر Termux بنجاح — جاهز للتشغيل!';
+      dot.className = 'dot ok';
+      return true;
+    }
+  } catch (e) {}
+  st.style.color = '#f87171';
+  st.innerText = 'تعذر الاتصال بالجسر — تأكد أن bridge.py وcloudflared يعملان في Termux.';
+  dot.className = 'dot err';
+  return false;
+}
+
+async function pollStatus() {
+  const url = cleanBridgeUrl();
+  if (!url) return;
+  try {
+    const res = await fetch(url + '/status');
+    const data = await res.json();
+    document.getElementById('phaseText').innerText = data.phase || '';
+    document.getElementById('progressBar').style.width = (data.progress || 0) + '%';
+    document.getElementById('actCount').innerText = (data.steps_done || 0) + ' خطوة منفذة';
+    if (data.current_url) document.getElementById('targetUrl').innerText = data.current_url;
+    setLogs(data.logs || []);
+
+    if (!data.running) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      document.getElementById('startBtn').disabled = false;
+      document.getElementById('stopBtn').style.display = 'none';
+      document.getElementById('topBadge').innerText = 'جاهز للبدء';
+      document.getElementById('phaseBadge').innerText = 'انتهى';
+    }
+  } catch (e) {}
 }
 
 async function startBot() {
+  const url = cleanBridgeUrl();
+  if (!url) {
+    alert('الصق رابط جسر Termux (trycloudflare.com) في الأعلى أولاً');
+    return;
+  }
   const username = document.getElementById('username').value.trim();
   const password = document.getElementById('password').value.trim();
   if (!username || !password) {
@@ -294,35 +286,49 @@ async function startBot() {
     return;
   }
 
-  const btn = document.getElementById('startBtn');
-  btn.disabled = true;
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('stopBtn').style.display = 'block';
   document.getElementById('topBadge').innerText = 'جاري التشغيل';
   document.getElementById('phaseBadge').innerText = 'يعمل';
-  document.getElementById('phaseText').innerText = `جاري تجهيز جلسة ${formData.subject}...`;
-  document.getElementById('progressBar').style.width = '40%';
-  addLocalLog(`بدء الجلسة | ${formData.year} | ${formData.track} | ${formData.subject}`);
+  document.getElementById('phaseText').innerText = 'جاري تشغيل متصفح Playwright على Termux...';
 
   try {
-    const res = await fetch('/api/start', {
+    const res = await fetch(url + '/start', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ ...formData, username, password })
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...formData,
+        username,
+        password,
+        solver_api: window.location.origin + '/api/solve'
+      })
     });
     const data = await res.json();
-    if (data.logs) {
-      data.logs.forEach(l => logs.push(l));
-      renderLogs();
+    if (!data.ok) {
+      alert(data.message || 'تعذر بدء الجلسة');
+      document.getElementById('startBtn').disabled = false;
+      document.getElementById('stopBtn').style.display = 'none';
+      return;
     }
-    document.getElementById('phaseText').innerText = data.phase || 'اكتمل الفحص';
-    document.getElementById('progressBar').style.width = (data.progress || 100) + '%';
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollStatus, 2000);
+    pollStatus();
   } catch (e) {
-    addLocalLog('حدث خطأ في الاتصال بالسيرفر.');
-    document.getElementById('phaseText').innerText = 'تعذر الاتصال بالسيرفر';
-  } finally {
-    btn.disabled = false;
+    alert('فشل الاتصال بجسر Termux. تأكد من صحة رابط trycloudflare.com وأنه ما زال مفتوحاً.');
+    document.getElementById('startBtn').disabled = false;
+    document.getElementById('stopBtn').style.display = 'none';
     document.getElementById('topBadge').innerText = 'جاهز للبدء';
     document.getElementById('phaseBadge').innerText = 'جاهز';
   }
+}
+
+async function stopBot() {
+  const url = cleanBridgeUrl();
+  if (!url) return;
+  try {
+    await fetch(url + '/stop', { method: 'POST' });
+    pollStatus();
+  } catch (e) {}
 }
 </script>
 </body>
@@ -335,82 +341,66 @@ async def home():
     return HTML_PAGE
 
 
-@app.get("/api/inspect")
-async def inspect_portal(url: str = PORTAL_URL):
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True, timeout=15.0, headers=BROWSER_HEADERS
-        ) as client:
-            resp = await client.get(url)
-            final_url = str(resp.url)
-            html = resp.text
+@app.post("/api/solve")
+async def solve_screen(req: Request):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return JSONResponse({"error": "GEMINI_API_KEY غير موجود في Vercel"}, status_code=500)
 
-            parser = DeepInspector()
-            parser.feed(html)
-
-            html_urls, html_paths = extract_endpoints(html)
-            script_urls = [urljoin(final_url, s) for s in parser.scripts]
-            js_urls = set()
-            js_paths = set()
-
-            base_host = urlparse(final_url).netloc
-            checked_scripts = []
-            for su in script_urls:
-                if urlparse(su).netloc == base_host and len(checked_scripts) < 3:
-                    try:
-                        js_resp = await client.get(su, timeout=8.0)
-                        if js_resp.status_code == 200:
-                            checked_scripts.append(su)
-                            u2, p2 = extract_endpoints(js_resp.text)
-                            js_urls.update(u2)
-                            js_paths.update(p2)
-                    except Exception:
-                        pass
-
-            return JSONResponse({
-                "status": resp.status_code,
-                "final_url": final_url,
-                "title": parser.title,
-                "links": parser.links[:25],
-                "scripts": script_urls[:15],
-                "checked_scripts": checked_scripts,
-                "html_urls": html_urls,
-                "html_paths": html_paths,
-                "js_urls": sorted(js_urls)[:30],
-                "js_paths": sorted(js_paths)[:30],
-                "html_snippet": html[:1000],
-            })
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
-@app.post("/api/start")
-async def start_session(req: Request):
     body = await req.json()
-    username = (body.get("username") or "").strip()
-    subject = (body.get("subject") or "").strip()
-    language = (body.get("language") or "none").strip().lower()
-    server_logs = []
+    image_b64 = body.get("image_b64", "")
+    page_text = (body.get("page_text") or "")[:3500]
+    url = body.get("url", "")
+    subject = body.get("subject", "")
+    language = body.get("language", "python")
+    year = body.get("year", "")
+    track = body.get("track", "")
 
-    def log(msg: str):
-        server_logs.append(f"[{now_str()}] {msg}")
+    prompt = f"""أنت مساعد أتمتة ذكي لمنصات التعليم (QUREO للبرمجة وLearning Square للثقافة المالية).
+بيانات الطالب المختارة:
+- السنة: {year} | النوع: {track}
+- المادة المطلوبة: {subject} | لغة البرمجة المطلوبة: {language}
+- الرابط الحالي: {url}
 
-    has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-    log(f"حالة محرك Gemini AI: {'مفعل وجاهز' if has_gemini else 'غير مضاف'}")
-    log(f"تم استلام الحساب ({username[:3]}***) داخل الجلسة المؤقتة.")
+النص المستخرج من الصفحة:
+{page_text}
 
-    if language == "python":
-        log("تم تفعيل وضع حل أكواد وأسئلة: Python (بايثون).")
-    elif language == "java":
-        log("تم تفعيل وضع حل أكواد وأسئلة: Java (جافا).")
-    else:
-        log(f"تم تفعيل وضع حل أسئلة: {subject}.")
+حلل لقطة الشاشة المرفقة (أبعادها موحدة من 0 إلى 1000 على المحورين X و Y حيث 0,0 أعلى اليسار و 1000,1000 أسفل اليمين)، ثم اختر الإجراء الوحيد الصحيح التالي للتقدم وحل الدرس أو السؤال:
+- إذا كان هناك اختيار كورس أو لغة، اختر ما يطابق ({subject} / {language}).
+- إذا كان هناك درس مفتوح أو زر "التالي / Next / ابدأ / Start / متابعة / تحقق / Run / Check"، اضغط عليه.
+- إذا كان هناك سؤال اختيار من متعدد، اختر الإجابة الصحيحة بدقة.
+- إذا كان هناك محرر كود يطلب كتابة كود {language}، استخدم action="type_code" واكتب الكود الصحيح والكامل فقط في code_or_text، وضع إحداثيات محرر الكود في x_norm, y_norm.
+- إذا انتهت كل الأنشطة أو ظهر خطأ تسجيل دخول (كلمة مرور خاطئة)، استخدم action="done".
 
-    log("لإكمال ربط الدخول الفعلي بـ Sprix، افتح رابط الفحص: /api/inspect")
+أرجع JSON فقط بهذا الشكل الصارم بدون أي كلام إضافي:
+{{
+  "thought": "وصف قصير بالعربي لما وجدته وما ستفعله الآن",
+  "action": "click" | "type_code" | "type_input" | "scroll" | "wait" | "done",
+  "target_text": "النص الظاهر على الزر أو الاختيار المراد الضغط عليه إن وجد، وإلا فارغ",
+  "x_norm": 500,
+  "y_norm": 500,
+  "code_or_text": "الكود أو النص المطلوب كتابته عند type_code أو type_input فقط",
+  "submit_text": "نص زر الإرسال/التشغيل بعد الكتابة إن وجد مثل Run أو تحقق أو إرسال، وإلا فارغ"
+}}"""
 
-    return JSONResponse({
-        "ok": True,
-        "phase": f"جاهز لبدء الحل ({subject}) — بانتظار مسار الدخول",
-        "progress": 60,
-        "logs": server_logs,
-    })
+    try:
+        client = genai.Client(api_key=api_key)
+        contents = [prompt]
+        if image_b64:
+            img_bytes = base64.b64decode(image_b64)
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        raw = (response.text or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S)
+        decision = json.loads(raw)
+        return JSONResponse({"ok": True, "decision": decision})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
