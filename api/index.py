@@ -391,7 +391,7 @@ async def solve_screen(req: Request):
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.8-flash",
             contents=contents,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
