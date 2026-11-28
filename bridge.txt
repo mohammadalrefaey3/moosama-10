@@ -1,0 +1,270 @@
+import asyncio
+import base64
+from datetime import datetime
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+import httpx
+from playwright.async_api import async_playwright
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+STATE = {
+    "running": False,
+    "stop_requested": False,
+    "phase": "في انتظار بدء الجلسة",
+    "progress": 0,
+    "steps_done": 0,
+    "current_url": "",
+    "logs": [],
+}
+
+ACTIVE_TASK = None
+
+
+def log(msg: str):
+    t = datetime.now().strftime("%H:%M:%S")
+    STATE["logs"].append(f"[{t}] {msg}")
+    if len(STATE["logs"]) > 120:
+        STATE["logs"] = STATE["logs"][-120:]
+    print(f"[{t}] {msg}", flush=True)
+
+
+async def try_auto_login(page, username: str, password: str):
+    log("جاري البحث عن خانات تسجيل الدخول...")
+    try:
+        pwd = page.locator("input[type='password']").first
+        await pwd.wait_for(state="visible", timeout=10000)
+
+        user_input = page.locator(
+            "input[type='text'], input[type='email'], input[name*='user'], input[name*='id'], input[name*='login'], input:not([type])"
+        ).first
+        await user_input.fill(username)
+        await pwd.fill(password)
+
+        submit = page.locator("button[type='submit'], input[type='submit']").first
+        if await submit.count() > 0:
+            await submit.click()
+        else:
+            await pwd.press("Enter")
+
+        log("تم إرسال بيانات الدخول — جاري انتظار تحميل الحساب...")
+        await page.wait_for_timeout(5000)
+    except Exception:
+        log("لم تظهر خانات دخول تقليدية فوراً؛ سيتولى الذكاء الاصطناعي فحص الشاشة.")
+
+
+async def execute_action(page, decision: dict):
+    action = (decision.get("action") or "wait").lower()
+    target_text = (decision.get("target_text") or "").strip()
+    code_or_text = decision.get("code_or_text") or ""
+    submit_text = (decision.get("submit_text") or "").strip()
+
+    x_norm = int(decision.get("x_norm") or 500)
+    y_norm = int(decision.get("y_norm") or 500)
+    px = max(5, min(1275, int(x_norm * 1280 / 1000)))
+    py = max(5, min(795, int(y_norm * 800 / 1000)))
+
+    if action == "click":
+        clicked = False
+        if target_text:
+            try:
+                loc = page.get_by_text(target_text, exact=False).first
+                if await loc.is_visible(timeout=2000):
+                    await loc.click(timeout=3000)
+                    clicked = True
+            except Exception:
+                pass
+        if not clicked:
+            await page.mouse.click(px, py)
+        await page.wait_for_timeout(2500)
+
+    elif action == "type_code":
+        await page.mouse.click(px, py)
+        await page.wait_for_timeout(400)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Backspace")
+        await page.keyboard.insert_text(code_or_text)
+        await page.wait_for_timeout(800)
+        if submit_text:
+            try:
+                btn = page.get_by_text(submit_text, exact=False).first
+                if await btn.is_visible(timeout=2000):
+                    await btn.click(timeout=3000)
+            except Exception:
+                pass
+        await page.wait_for_timeout(3000)
+
+    elif action == "type_input":
+        await page.mouse.click(px, py)
+        await page.wait_for_timeout(300)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.insert_text(code_or_text)
+        if submit_text:
+            try:
+                btn = page.get_by_text(submit_text, exact=False).first
+                if await btn.is_visible(timeout=2000):
+                    await btn.click(timeout=3000)
+            except Exception:
+                await page.keyboard.press("Enter")
+        await page.wait_for_timeout(2500)
+
+    elif action == "scroll":
+        await page.mouse.wheel(0, 500)
+        await page.wait_for_timeout(1500)
+
+    elif action == "wait":
+        await page.wait_for_timeout(3500)
+
+
+async def run_automation(cfg: dict):
+    STATE["running"] = True
+    STATE["stop_requested"] = False
+    STATE["steps_done"] = 0
+    STATE["progress"] = 5
+    STATE["logs"] = []
+
+    language = cfg.get("language", "python")
+    subject = cfg.get("subject", "البرمجة")
+    solver_api = cfg.get("solver_api", "https://moosama-10.vercel.app/api/solve")
+    target_url = (
+        "https://egy.app.spx-learning-square.com/login"
+        if language == "finance"
+        else "https://me-portal.qureo.education/"
+    )
+
+    STATE["current_url"] = target_url
+    STATE["phase"] = f"جاري فتح المنصة ({subject})..."
+    log(f"بدء التشغيل التلقائي | {cfg.get('year')} | {cfg.get('track')} | {subject}")
+
+    browser = None
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+            )
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                locale="ar-EG",
+            )
+            page = await context.new_page()
+
+            log(f"فتح الرابط: {target_url}")
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(4000)
+            STATE["current_url"] = page.url
+            STATE["progress"] = 15
+
+            await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
+            STATE["current_url"] = page.url
+            STATE["progress"] = 25
+
+            max_steps = 40
+            async with httpx.AsyncClient(timeout=50.0) as http_client:
+                for step in range(1, max_steps + 1):
+                    if STATE["stop_requested"]:
+                        log("تم إيقاف الجلسة بناءً على طلبك.")
+                        STATE["phase"] = "تم الإيقاف يدوياً"
+                        break
+
+                    STATE["current_url"] = page.url
+                    STATE["phase"] = f"الخطوة {step}: تحليل الشاشة بواسطة Gemini AI..."
+
+                    img_bytes = await page.screenshot(type="jpeg", quality=65)
+                    img_b64 = base64.b64encode(img_bytes).decode("utf-8")
+
+                    try:
+                        page_text = await page.inner_text("body")
+                    except Exception:
+                        page_text = ""
+
+                    resp = await http_client.post(
+                        solver_api,
+                        json={
+                            "image_b64": img_b64,
+                            "page_text": page_text[:3500],
+                            "url": page.url,
+                            "subject": subject,
+                            "language": language,
+                            "year": cfg.get("year", ""),
+                            "track": cfg.get("track", ""),
+                            "step": step,
+                        },
+                    )
+                    res_json = resp.json()
+                    if not res_json.get("ok"):
+                        log(f"خطأ من محرك Gemini: {res_json.get('error')}")
+                        await page.wait_for_timeout(4000)
+                        continue
+
+                    decision = res_json["decision"]
+                    thought = decision.get("thought", "")
+                    action = decision.get("action", "wait")
+
+                    log(f"[خطوة {step}] {thought} ({action})")
+                    STATE["steps_done"] = step
+                    STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+
+                    if action == "done":
+                        STATE["phase"] = "اكتملت الجلسة بنجاح"
+                        STATE["progress"] = 100
+                        log("أنهى الذكاء الاصطناعي المهام المتاحة.")
+                        break
+
+                    await execute_action(page, decision)
+
+            if not STATE["stop_requested"] and STATE["progress"] < 100:
+                STATE["phase"] = "اكتمل الحد الأقصى للخطوات في هذه الجلسة"
+                STATE["progress"] = 100
+                log("انتهت الدورة الحالية (يمكنك الضغط على البدء مرة أخرى للاستكمال).")
+
+    except Exception as e:
+        log(f"خطأ أثناء التشغيل: {str(e)}")
+        STATE["phase"] = "توقفت الجلسة بسبب خطأ — راجع السجل"
+    finally:
+        if browser:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        STATE["running"] = False
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/status")
+async def status():
+    return STATE
+
+
+@app.post("/start")
+async def start(req: Request):
+    global ACTIVE_TASK
+    if STATE["running"]:
+        return {"ok": False, "message": "توجد جلسة تعمل بالفعل!"}
+    cfg = await req.json()
+    ACTIVE_TASK = asyncio.create_task(run_automation(cfg))
+    return {"ok": True}
+
+
+@app.post("/stop")
+async def stop():
+    STATE["stop_requested"] = True
+    log("تم استلام أمر الإيقاف...")
+    return {"ok": True}
