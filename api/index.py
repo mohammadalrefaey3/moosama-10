@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
@@ -15,19 +16,25 @@ BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "ar,en-US;q=0.9,en;q=0.8,ja;q=0.7",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
 }
 
+KEYWORDS = (
+    "api", "auth", "login", "signin", "sign-in", "token",
+    "session", "oauth", "sso", "student", "user", "spx", "qureo", "egy", "portal"
+)
+IGNORE_DOMAINS = (
+    "w3.org", "fonts.googleapis.com", "fonts.gstatic.com",
+    "schema.org", "mozilla.org", "reactjs.org", "vuejs.org", "gstatic.com"
+)
 
-class PageInspector(HTMLParser):
+
+class DeepInspector(HTMLParser):
     def __init__(self):
         super().__init__()
         self.in_title = False
         self.title = ""
+        self.links = []
+        self.scripts = []
         self.forms = []
         self._current_form = None
         self.inputs_all = []
@@ -37,6 +44,10 @@ class PageInspector(HTMLParser):
         a = {k.lower(): (v or "") for k, v in attrs}
         if tag == "title":
             self.in_title = True
+        elif tag == "a" and a.get("href"):
+            self.links.append(a["href"])
+        elif tag == "script" and a.get("src"):
+            self.scripts.append(a["src"])
         elif tag == "form":
             self._current_form = {
                 "action": a.get("action", ""),
@@ -71,6 +82,21 @@ def now_str():
     return datetime.now(EGYPT_TZ).strftime("%H:%M:%S")
 
 
+def extract_endpoints(text: str):
+    urls = set()
+    for u in re.findall(r'https?://[a-zA-Z0-9._:/?&=%~+-]{6,160}', text):
+        if not any(d in u for d in IGNORE_DOMAINS):
+            urls.add(u.rstrip(".,;'\")}]"))
+
+    paths = set()
+    for p in re.findall(r'["\'](/[a-zA-Z0-9_./:-]{2,90})["\']', text):
+        low = p.lower()
+        if any(k in low for k in KEYWORDS):
+            paths.add(p)
+
+    return sorted(urls)[:30], sorted(paths)[:30]
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -95,8 +121,9 @@ HTML_PAGE = """<!DOCTYPE html>
   .step-pill.active { background: #26204d; border-color: #7c3aed; color: #fff; font-weight: 700; }
   .option-card { background: #161a2e; border: 1px solid #262b46; border-radius: 12px; padding: 16px; margin-bottom: 10px; cursor: pointer; transition: 0.2s; }
   .option-card.selected { border-color: #7c3aed; background: #1e1b3a; }
-  .option-card h3 { margin: 0 0 4px; font-size: 15px; color: #fff; }
+  .option-card h3 { margin: 0 0 4px; font-size: 15px; color: #fff; display: flex; align-items: center; justify-content: space-between; }
   .option-card span { font-size: 12px; color: #94a3b8; }
+  .lang-tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #26204d; color: #c4b5fd; font-weight: 700; }
   input { width: 100%; background: #0d101d; border: 1px solid #282e4a; color: #fff; padding: 12px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; outline: none; }
   input:focus { border-color: #7c3aed; }
   .btn { width: 100%; background: linear-gradient(90deg, #6366f1, #7c3aed); color: #fff; border: none; padding: 13px; border-radius: 12px; font-size: 14px; font-weight: 700; cursor: pointer; margin-top: 6px; }
@@ -165,11 +192,17 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div class="step-panel" id="step4">
-      <div class="option-card selected" onclick="selectOpt('subject','البرمجة (Python / Java)',this)">
-        <h3>البرمجة</h3><span>حل دروس وأنشطة البرمجة تلقائياً</span>
+      <div class="option-card selected" onclick="selectSubject('البرمجة — بايثون','python',this)">
+        <h3><span>البرمجة (بايثون)</span><span class="lang-tag">Python</span></h3>
+        <span>حل دروس وأنشطة وأكواد لغة Python تلقائياً</span>
       </div>
-      <div class="option-card" onclick="selectOpt('subject','الثقافة المالية',this)">
-        <h3>الثقافة المالية</h3><span>حل دروس وأنشطة الثقافة المالية</span>
+      <div class="option-card" onclick="selectSubject('البرمجة — جافا','java',this)">
+        <h3><span>البرمجة (جافا)</span><span class="lang-tag">Java</span></h3>
+        <span>حل دروس وأنشطة وأكواد لغة Java تلقائياً</span>
+      </div>
+      <div class="option-card" onclick="selectSubject('الثقافة المالية','none',this)">
+        <h3><span>الثقافة المالية</span><span class="lang-tag">مالية</span></h3>
+        <span>حل دروس وأنشطة الثقافة المالية تلقائياً</span>
       </div>
       <button class="btn" id="startBtn" onclick="startBot()">ابدأ الحل التلقائي الآن</button>
       <button class="btn btn-secondary" onclick="goStep(3)">رجوع</button>
@@ -207,11 +240,23 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let formData = { year: 'أولى ثانوي', track: 'عام (عربي)', subject: 'البرمجة (Python / Java)' };
+let formData = {
+  year: 'أولى ثانوي',
+  track: 'عام (عربي)',
+  subject: 'البرمجة — بايثون',
+  language: 'python'
+};
 let logs = [];
 
 function selectOpt(key, val, el) {
   formData[key] = val;
+  el.parentElement.querySelectorAll('.option-card').forEach(c => c.classList.remove('selected'));
+  el.classList.add('selected');
+}
+
+function selectSubject(subjectVal, langVal, el) {
+  formData.subject = subjectVal;
+  formData.language = langVal;
   el.parentElement.querySelectorAll('.option-card').forEach(c => c.classList.remove('selected'));
   el.classList.add('selected');
 }
@@ -253,8 +298,8 @@ async function startBot() {
   btn.disabled = true;
   document.getElementById('topBadge').innerText = 'جاري التشغيل';
   document.getElementById('phaseBadge').innerText = 'يعمل';
-  document.getElementById('phaseText').innerText = 'جاري الاتصال ببوابة Sprix وفحص الدخول...';
-  document.getElementById('progressBar').style.width = '35%';
+  document.getElementById('phaseText').innerText = `جاري تجهيز جلسة ${formData.subject}...`;
+  document.getElementById('progressBar').style.width = '40%';
   addLocalLog(`بدء الجلسة | ${formData.year} | ${formData.track} | ${formData.subject}`);
 
   try {
@@ -290,127 +335,82 @@ async def home():
     return HTML_PAGE
 
 
+@app.get("/api/inspect")
+async def inspect_portal(url: str = PORTAL_URL):
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=15.0, headers=BROWSER_HEADERS
+        ) as client:
+            resp = await client.get(url)
+            final_url = str(resp.url)
+            html = resp.text
+
+            parser = DeepInspector()
+            parser.feed(html)
+
+            html_urls, html_paths = extract_endpoints(html)
+            script_urls = [urljoin(final_url, s) for s in parser.scripts]
+            js_urls = set()
+            js_paths = set()
+
+            base_host = urlparse(final_url).netloc
+            checked_scripts = []
+            for su in script_urls:
+                if urlparse(su).netloc == base_host and len(checked_scripts) < 3:
+                    try:
+                        js_resp = await client.get(su, timeout=8.0)
+                        if js_resp.status_code == 200:
+                            checked_scripts.append(su)
+                            u2, p2 = extract_endpoints(js_resp.text)
+                            js_urls.update(u2)
+                            js_paths.update(p2)
+                    except Exception:
+                        pass
+
+            return JSONResponse({
+                "status": resp.status_code,
+                "final_url": final_url,
+                "title": parser.title,
+                "links": parser.links[:25],
+                "scripts": script_urls[:15],
+                "checked_scripts": checked_scripts,
+                "html_urls": html_urls,
+                "html_paths": html_paths,
+                "js_urls": sorted(js_urls)[:30],
+                "js_paths": sorted(js_paths)[:30],
+                "html_snippet": html[:1000],
+            })
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
 @app.post("/api/start")
 async def start_session(req: Request):
     body = await req.json()
     username = (body.get("username") or "").strip()
-    password = (body.get("password") or "").strip()
+    subject = (body.get("subject") or "").strip()
+    language = (body.get("language") or "none").strip().lower()
     server_logs = []
 
     def log(msg: str):
         server_logs.append(f"[{now_str()}] {msg}")
 
     has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-    log(f"حالة محرك Gemini AI: {'مفعل وجاهز' if has_gemini else 'غير مضاف في Environment Variables'}")
+    log(f"حالة محرك Gemini AI: {'مفعل وجاهز' if has_gemini else 'غير مضاف'}")
     log(f"تم استلام الحساب ({username[:3]}***) داخل الجلسة المؤقتة.")
 
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=20.0,
-            headers=BROWSER_HEADERS,
-        ) as client:
-            log(f"جاري فتح البوابة: {PORTAL_URL}")
-            resp = await client.get(PORTAL_URL)
-            final_url = str(resp.url)
-            log(f"الاستجابة: {resp.status_code} | الرابط النهائي: {final_url}")
+    if language == "python":
+        log("تم تفعيل وضع حل أكواد وأسئلة: Python (بايثون).")
+    elif language == "java":
+        log("تم تفعيل وضع حل أكواد وأسئلة: Java (جافا).")
+    else:
+        log(f"تم تفعيل وضع حل أسئلة: {subject}.")
 
-            if resp.status_code == 403:
-                log("تنبيه: البوابة رفضت الطلب (403) — يوجد حظر WAF أو حظر IP سحابي.")
-                return JSONResponse({
-                    "ok": False,
-                    "phase": "البوابة رفضت الاتصال المباشر (403)",
-                    "progress": 50,
-                    "logs": server_logs,
-                })
+    log("لإكمال ربط الدخول الفعلي بـ Sprix، افتح رابط الفحص: /api/inspect")
 
-            html_text = resp.text
-            inspector = PageInspector()
-            inspector.feed(html_text)
-
-            if inspector.title:
-                log(f"عنوان الصفحة: {inspector.title}")
-
-            # البحث عن نموذج تسجيل دخول يحتوي على خانة كلمة مرور
-            login_form = None
-            for f in inspector.forms:
-                if any(i["type"] == "password" for i in f["inputs"]):
-                    login_form = f
-                    break
-
-            if not login_form:
-                is_spa = any(
-                    marker in html_text
-                    for marker in ('id="root"', 'id="app"', "__NEXT_DATA__", "__NUXT__", "vite", "chunk")
-                )
-                input_names = [i["name"] or i["id"] for i in inspector.inputs_all if i["name"] or i["id"]]
-                if is_spa:
-                    log("تم فتح الصفحة بنجاح (200)، لكنها صفحة JavaScript (SPA) تحمل واجهة الدخول ديناميكياً.")
-                else:
-                    log(f"لم يتم العثور على نموذج دخول مباشر. الحقول الموجودة: {input_names[:8]}")
-                return JSONResponse({
-                    "ok": True,
-                    "phase": "تم فتح البوابة بنجاح — بانتظار مسار API الدخول",
-                    "progress": 70,
-                    "logs": server_logs,
-                })
-
-            # تجهيز بيانات الدخول من النموذج المكتشف
-            payload = {}
-            user_field = None
-            pass_field = None
-            for inp in login_form["inputs"]:
-                name = inp["name"]
-                if not name:
-                    continue
-                t = inp["type"]
-                if t == "hidden":
-                    payload[name] = inp["value"]
-                elif t == "password" and not pass_field:
-                    pass_field = name
-                    payload[name] = password
-                elif t in ("text", "email", "tel") and not user_field:
-                    user_field = name
-                    payload[name] = username
-
-            action_url = urljoin(final_url, login_form["action"]) if login_form["action"] else final_url
-            log(f"تم اكتشاف نموذج الدخول! الحقول: user={user_field}, pass={pass_field}")
-            log(f"جاري إرسال طلب تسجيل الدخول إلى: {action_url}")
-
-            parsed = urlparse(final_url)
-            post_headers = {
-                "Referer": final_url,
-                "Origin": f"{parsed.scheme}://{parsed.netloc}",
-                "Content-Type": "application/x-www-form-urlencoded",
-            }
-            login_resp = await client.post(action_url, data=payload, headers=post_headers)
-            after_url = str(login_resp.url)
-            cookie_names = list(client.cookies.keys())
-
-            log(f"نتيجة تسجيل الدخول: {login_resp.status_code} | الرابط بعد الدخول: {after_url}")
-            log(f"عدد الكوكيز المستلمة: {len(cookie_names)} ({', '.join(cookie_names[:5])})")
-
-            if after_url != final_url and login_resp.status_code == 200:
-                log("تم تسجيل الدخول والتحويل بنجاح! جاهزون الآن لربط خطوة قراءة وحل الأسئلة.")
-                phase = "تم تسجيل الدخول في Sprix بنجاح"
-                progress = 100
-            else:
-                log("تم إرسال الطلب، لكن الرابط لم يتغير (قد تحتاج البوابة تحققاً إضافياً أو البيانات غير مطابقة).")
-                phase = "تم إرسال محاولة الدخول — راجع السجل"
-                progress = 85
-
-            return JSONResponse({
-                "ok": True,
-                "phase": phase,
-                "progress": progress,
-                "logs": server_logs,
-            })
-
-    except Exception as e:
-        log(f"خطأ أثناء الاتصال: {str(e)}")
-        return JSONResponse({
-            "ok": False,
-            "phase": "حدث خطأ أثناء الاتصال بالبوابة",
-            "progress": 40,
-            "logs": server_logs,
-        })
+    return JSONResponse({
+        "ok": True,
+        "phase": f"جاهز لبدء الحل ({subject}) — بانتظار مسار الدخول",
+        "progress": 60,
+        "logs": server_logs,
+    })
