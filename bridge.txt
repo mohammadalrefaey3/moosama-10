@@ -7,7 +7,7 @@ import re
 import sys
 from datetime import datetime
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -57,7 +57,7 @@ def log(msg: str):
 
 ARABIC_ORDINALS = [
     ("الخامس والعشرون", 25), ("الرابع والعشرون", 24), ("الثالث والعشرون", 23),
-    ("الثاني والعشرون", 22), ("الحادي والعشرون", 21), ("العشرون", 20),
+    ("الثاني والعشرون", 22), ("الحادي والعشرون", 21), ("العشرون", 20), ("العشرين", 20),
     ("التاسع عشر", 19), ("الثامن عشر", 18), ("السابع عشر", 17),
     ("السادس عشر", 16), ("الخامس عشر", 15), ("الرابع عشر", 14),
     ("الثالث عشر", 13), ("الثاني عشر", 12), ("الحادي عشر", 11),
@@ -74,6 +74,7 @@ def detect_level_num(text: str, url: str = "") -> int:
         r"level[\-_/\s]*0?(\d{1,2})",
         r"chapter[\-_/\s]*0?(\d{1,2})",
         r"المستوى\s*(?:ال)?(\d{1,2})",
+        r"المستوي\s*(?:ال)?(\d{1,2})",
         r"مستوى\s*(\d{1,2})",
     ]
     for pat in patterns:
@@ -104,19 +105,67 @@ def detect_lesson_num(text: str, url: str = "") -> int:
             num = int(m.group(1))
             if 1 <= num <= 40:
                 return num
+    for prefix in ("الدرس", "السؤال", "التدريب"):
+        for word, num in ARABIC_ORDINALS:
+            if f"{prefix} {word}" in combined:
+                return num
     return 0
+
+
+ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+NOISE_WORDS = (
+    "http://", "https://", "www.", "efrah7", "blogspot", "blogger",
+    "facebook", "whatsapp", "telegram", "youtube", "twitter", "copyright",
+    "function(", "document.", "window.", "margin:", "padding:", "{display:",
+    "font-size", "background:", "var ", "const ", "let ", "<!doctype", "<html", "<div", "<script",
+)
+PY_STRONG_MARKERS = (
+    "print(", "input(", "def ", "for ", "while ", "if ", "elif ", "else:",
+    "import ", "range(", "len(", "type(", "str(", "int(", "float(",
+    "append(", "return", "#print(", "==", "!=", "<=", ">=", "+=", "-=",
+)
+
+
+def is_python_code_line(raw_line: str) -> bool:
+    s = raw_line.strip()
+    if not s or len(s) < 3 or len(s) > 220:
+        return False
+    if ARABIC_RE.search(s):
+        return False
+    if not re.search(r"[A-Za-z0-9]", s):
+        return False
+    low = s.lower()
+    if any(nw in low for nw in NOISE_WORDS):
+        return False
+    if re.fullmatch(r"[\.\-_=\*\s\d]+", s):
+        return False
+    if any(m in s for m in PY_STRONG_MARKERS):
+        return True
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s):
+        return True
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\(", s):
+        return True
+    if s.startswith("#") and re.search(r"[A-Za-z]{2,}", s):
+        return True
+    if raw_line.startswith(("  ", "\t")) and any(ch in s for ch in ("(", "=", ":", "[", "]")):
+        return True
+    return False
 
 
 def looks_like_python_code(code: str) -> bool:
     c = code.strip()
-    if len(c) < 4 or len(c) > 3000:
+    if len(c) < 5 or len(c) > 3000:
         return False
-    bad_markers = ("<html", "<div", "<script", "function(", "document.", "window.", "margin:", "padding:", "{display:")
     low = c.lower()
-    if any(b in low for b in bad_markers):
+    if any(nw in low for nw in ("<html", "<div", "<script", "function(", "document.", "window.", "margin:", "padding:")):
         return False
-    py_markers = ("print(", "input(", "def ", "for ", "while ", "if ", "elif ", "else:", "import ", "range(", "=", "len(", "int(", "str(", "float(", "return ")
-    return any(m in c for m in py_markers)
+    return any(m in c for m in PY_STRONG_MARKERS) or bool(re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", c, flags=re.M))
+
+
+BLOCK_TAGS = {
+    "div", "p", "br", "li", "tr", "td", "h1", "h2", "h3", "h4", "h5",
+    "blockquote", "pre", "section", "article", "header", "footer",
+}
 
 
 class ArticleParser(HTMLParser):
@@ -128,75 +177,76 @@ class ArticleParser(HTMLParser):
         self.links = []
         self._cur_href = ""
         self._cur_a_text = []
-        self.in_code = False
-        self.code_depth = 0
-        self.code_buf = []
-        self.in_heading = False
-        self.heading_buf = []
-        self.last_context = ""
-        self.blocks = []
-        self.plain_lines = []
         self._skip_depth = 0
+        self._in_post_body = False
+        self._post_div_depth = 0
+        self._line_buf = []
+        self.post_lines = []
+        self.all_lines = []
+
+    def _flush_line(self):
+        if not self._line_buf:
+            return
+        raw = html.unescape("".join(self._line_buf)).replace("\xa0", " ").replace("\r", "")
+        self._line_buf = []
+        for part in raw.split("\n"):
+            cleaned = part.rstrip()
+            if cleaned.strip():
+                self.all_lines.append(cleaned)
+                if self._in_post_body:
+                    self.post_lines.append(cleaned)
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         a = {k.lower(): (v or "") for k, v in attrs}
-        if tag in ("script", "style", "noscript"):
+        if tag in ("script", "style", "noscript", "svg", "nav", "aside", "footer"):
+            self._flush_line()
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
             return
+
+        if tag == "div":
+            cls_id = f"{a.get('class', '')} {a.get('id', '')}".lower()
+            if not self._in_post_body and any(k in cls_id for k in ("post-body", "entry-content", "article-body")):
+                self._flush_line()
+                self._in_post_body = True
+                self._post_div_depth = 1
+            elif self._in_post_body:
+                self._post_div_depth += 1
+
         if tag == "title":
             self.in_title = True
         elif tag == "a" and a.get("href"):
             self._cur_href = urljoin(self.base_url, a["href"])
             self._cur_a_text = []
-        elif tag in ("pre", "code", "textarea"):
-            if not self.in_code:
-                self.in_code = True
-                self.code_buf = []
-            self.code_depth += 1
-        elif tag == "br":
-            if self.in_code:
-                self.code_buf.append("\n")
-            else:
-                self.plain_lines.append("\n")
-        elif tag in ("h1", "h2", "h3", "h4", "strong", "b", "p"):
-            self.in_heading = True
-            self.heading_buf = []
+
+        if tag in BLOCK_TAGS:
+            self._flush_line()
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag in ("script", "style", "noscript"):
+        if tag in ("script", "style", "noscript", "svg", "nav", "aside", "footer"):
             self._skip_depth = max(0, self._skip_depth - 1)
             return
         if self._skip_depth > 0:
             return
+
+        if tag in BLOCK_TAGS:
+            self._flush_line()
+
+        if tag == "div" and self._in_post_body:
+            self._post_div_depth -= 1
+            if self._post_div_depth <= 0:
+                self._in_post_body = False
+                self._post_div_depth = 0
+
         if tag == "title":
             self.in_title = False
         elif tag == "a" and self._cur_href:
             self.links.append((self._cur_href, "".join(self._cur_a_text).strip()))
             self._cur_href = ""
             self._cur_a_text = []
-        elif tag in ("pre", "code", "textarea") and self.in_code:
-            self.code_depth -= 1
-            if self.code_depth <= 0:
-                self.in_code = False
-                self.code_depth = 0
-                raw_code = html.unescape("".join(self.code_buf)).strip()
-                if looks_like_python_code(raw_code):
-                    self.blocks.append({
-                        "context": self.last_context[:300],
-                        "code": raw_code,
-                    })
-                self.code_buf = []
-        elif tag in ("h1", "h2", "h3", "h4", "strong", "b", "p") and self.in_heading:
-            self.in_heading = False
-            txt = re.sub(r"\s+", " ", html.unescape("".join(self.heading_buf))).strip()
-            if len(txt) >= 3:
-                self.last_context = txt
-                self.plain_lines.append(txt)
-            self.heading_buf = []
 
     def handle_data(self, data):
         if self._skip_depth > 0:
@@ -205,10 +255,62 @@ class ArticleParser(HTMLParser):
             self.title += data.strip()
         if self._cur_href:
             self._cur_a_text.append(data)
-        if self.in_code:
-            self.code_buf.append(data)
-        elif self.in_heading:
-            self.heading_buf.append(data)
+        self._line_buf.append(data)
+
+    def extract_blocks(self):
+        self._flush_line()
+        lines = self.post_lines if len(self.post_lines) >= 6 else self.all_lines
+        blocks = []
+        context_ring = []
+        current_lesson = 0
+        code_buf = []
+
+        def flush_code():
+            nonlocal code_buf
+            if not code_buf:
+                return
+            code_txt = "\n".join(code_buf).strip()
+            code_buf = []
+            if looks_like_python_code(code_txt):
+                ctx = " | ".join(context_ring[-4:])
+                is_ans = any(w in ctx for w in ("الاجاب", "الإجاب", "الكود النهائي", "الكود بالكامل", "الحل"))
+                blocks.append({
+                    "context": ctx[:320],
+                    "lesson": detect_lesson_num(ctx) or current_lesson,
+                    "is_answer": is_ans,
+                    "code": code_txt,
+                })
+
+        for line in lines:
+            s = line.strip()
+            # فصل الكود إن جاء في نفس السطر بعد نص عربي
+            if ARABIC_RE.search(s):
+                m_inline = re.search(r"(#?\s*print\s*\(.+\)|#?\s*input\s*\(.+\))$", s)
+                if m_inline:
+                    ar_part = s[:m_inline.start()].strip()
+                    py_part = m_inline.group(1).strip()
+                    if ar_part:
+                        flush_code()
+                        lnum = detect_lesson_num(ar_part)
+                        if lnum:
+                            current_lesson = lnum
+                        context_ring.append(ar_part[:180])
+                    if is_python_code_line(py_part):
+                        code_buf.append(py_part)
+                    continue
+
+            if is_python_code_line(line):
+                code_buf.append(line)
+            else:
+                flush_code()
+                if len(s) >= 3 and not re.fullmatch(r"[\.\-_=\*\s]+", s):
+                    lnum = detect_lesson_num(s)
+                    if lnum:
+                        current_lesson = lnum
+                    context_ring.append(s[:180])
+
+        flush_code()
+        return blocks
 
 
 async def fetch_html_smart(url: str, http_client: httpx.AsyncClient, page=None) -> str:
@@ -269,52 +371,38 @@ async def build_python_bank():
 
         print(f"تم العثور على {len(candidate_urls)} رابط مستوى بايثون في الدليل.", flush=True)
 
-        # معالجة صفحة الدليل نفسها إن كان بها أكواد مباشرة
-        for idx, blk in enumerate(hub_parser.blocks, 1):
-            key = (0, blk["code"])
-            if key not in seen_codes:
-                seen_codes.add(key)
-                entries.append({
-                    "id": len(entries) + 1,
-                    "level": detect_level_num(blk["context"]),
-                    "lesson": idx,
-                    "title": blk["context"],
-                    "code": blk["code"],
-                    "source": PYTHON_HUB_URL,
-                })
-
         for i, (u, link_text) in enumerate(candidate_urls[:35], 1):
             art_html = await fetch_html_smart(u, client, page)
             if not art_html:
                 continue
             p = ArticleParser(u)
             p.feed(art_html)
+            blocks = p.extract_blocks()
             lvl = detect_level_num(f"{p.title} {link_text}", u)
             added_here = 0
-            for idx, blk in enumerate(p.blocks, 1):
+            for idx, blk in enumerate(blocks, 1):
                 norm_code = blk["code"].strip()
                 key = (lvl, norm_code)
                 if key in seen_codes:
                     continue
                 seen_codes.add(key)
-                lesson_num = detect_lesson_num(blk["context"]) or idx
                 entries.append({
                     "id": len(entries) + 1,
                     "level": lvl,
-                    "lesson": lesson_num,
-                    "title": f"{p.title} | {blk['context']}"[:260],
+                    "lesson": blk["lesson"] or idx,
+                    "is_answer": blk["is_answer"],
+                    "title": f"{p.title} | {blk['context']}"[:280],
                     "code": norm_code,
                     "source": u,
                 })
                 added_here += 1
             print(f"[{i}/{len(candidate_urls[:35])}] المستوى {lvl or '?'} -> تم حفظ {added_here} كود", flush=True)
 
-        # مصدر إضافي سريع للأكواد إن كان متاحاً
         extra_html = await fetch_html_smart(EXTRA_PYTHON_URL, client, page)
         if extra_html:
             ep = ArticleParser(EXTRA_PYTHON_URL)
             ep.feed(extra_html)
-            for idx, blk in enumerate(ep.blocks, 1):
+            for idx, blk in enumerate(ep.extract_blocks(), 1):
                 lvl = detect_level_num(blk["context"])
                 key = (lvl, blk["code"].strip())
                 if key not in seen_codes:
@@ -322,7 +410,8 @@ async def build_python_bank():
                     entries.append({
                         "id": len(entries) + 1,
                         "level": lvl,
-                        "lesson": detect_lesson_num(blk["context"]) or idx,
+                        "lesson": blk["lesson"] or idx,
+                        "is_answer": True,
                         "title": blk["context"][:200],
                         "code": blk["code"].strip(),
                         "source": EXTRA_PYTHON_URL,
@@ -364,7 +453,8 @@ def find_local_python_solution(bank: list, page_text: str, url: str, tried_ids: 
         return None
     cur_lvl = detect_level_num(page_text, url)
     cur_lesson = detect_lesson_num(page_text, url)
-    page_tokens = tokenize(page_text[:2000])
+    page_tokens = tokenize(page_text[:2200])
+    quoted_strings = set(re.findall(r'["\']([^"\']{2,40})["\']', page_text))
 
     best_item = None
     best_score = -1
@@ -380,6 +470,13 @@ def find_local_python_solution(bank: list, page_text: str, url: str, tried_ids: 
 
         if cur_lesson and item.get("lesson") == cur_lesson:
             score += 30
+        if item.get("is_answer"):
+            score += 10
+
+        code_txt = item.get("code", "")
+        for qs in quoted_strings:
+            if qs in code_txt:
+                score += 25
 
         item_tokens = tokenize(item.get("title", ""))
         overlap = len(page_tokens & item_tokens)
@@ -458,7 +555,6 @@ async def try_auto_login(page, username: str, password: str):
         pass
     await page.wait_for_timeout(3000)
 
-    # تشخيص سريع لمحتوى صفحة الدخول حتى نعرف بالضبط ما يظهر عليها
     try:
         body_preview = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
         inp_count = await page.locator("input").count()
@@ -467,7 +563,6 @@ async def try_auto_login(page, username: str, password: str):
     except Exception:
         pass
 
-    # لو ظهرت شاشة ترحيب بها زر دخول قبل الخانات، نضغطه أولاً
     if await page.locator("input").count() == 0:
         for txt in ("تسجيل الدخول", "دخول", "Login", "Sign in", "Log in", "Student"):
             try:
@@ -480,7 +575,6 @@ async def try_auto_login(page, username: str, password: str):
             except Exception:
                 pass
 
-    # البحث في الصفحة الرئيسية وكل الـ iframes عن خانات الدخول
     targets = [page] + list(page.frames)
     for frame in targets:
         try:
@@ -509,7 +603,6 @@ async def try_auto_login(page, username: str, password: str):
                 await inputs.nth(1).fill(password)
                 log("تم إدخال كلمة المرور في الخانة الثانية.")
             else:
-                # دخول على مرحلتين: نرسل الكود أولاً ثم ننتظر خانة كلمة المرور
                 await page.keyboard.press("Enter")
                 await page.wait_for_timeout(3500)
                 pwd2 = frame.locator("input[type='password']").first
@@ -664,7 +757,6 @@ async def run_automation(cfg: dict):
                     except Exception:
                         page_text = ""
 
-                    # 1) محاولة الحل الفوري من قاعدة إجابات بايثون المحلية أولاً (صفر أخطاء 503)
                     if language == "python" and python_bank:
                         editor_sel = await has_code_editor(page)
                         if editor_sel:
@@ -680,7 +772,6 @@ async def run_automation(cfg: dict):
                                 STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
                                 continue
 
-                    # 2) الاحتياطي: استدعاء Gemini AI للشاشات والقوائم غير الموجودة في البنك المحلي
                     STATE["phase"] = f"الخطوة {step}: تحليل الشاشة بواسطة Gemini AI..."
                     img_bytes = await page.screenshot(type="jpeg", quality=65)
                     img_b64 = base64.b64encode(img_bytes).decode("utf-8")
