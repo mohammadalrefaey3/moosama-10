@@ -1,5 +1,3 @@
 fastapi
-uvicorn
-playwright
+httpx
 google-genai
-pillow
