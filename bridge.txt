@@ -1,6 +1,14 @@
 import asyncio
 import base64
+import html
+import json
+import os
+import re
+import sys
 from datetime import datetime
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
@@ -15,6 +23,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+BANK_FILE = "answers_python.json"
+PYTHON_HUB_URL = "https://www.efrah7.com/2026/09/qureo-python-second-secondary.html"
+EXTRA_PYTHON_URL = "https://qureoeducationsolve.vercel.app/"
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+}
 
 STATE = {
     "running": False,
@@ -32,33 +50,488 @@ ACTIVE_TASK = None
 def log(msg: str):
     t = datetime.now().strftime("%H:%M:%S")
     STATE["logs"].append(f"[{t}] {msg}")
-    if len(STATE["logs"]) > 120:
-        STATE["logs"] = STATE["logs"][-120:]
+    if len(STATE["logs"]) > 150:
+        STATE["logs"] = STATE["logs"][-150:]
     print(f"[{t}] {msg}", flush=True)
 
 
-async def try_auto_login(page, username: str, password: str):
-    log("جاري البحث عن خانات تسجيل الدخول...")
+ARABIC_ORDINALS = [
+    ("الخامس والعشرون", 25), ("الرابع والعشرون", 24), ("الثالث والعشرون", 23),
+    ("الثاني والعشرون", 22), ("الحادي والعشرون", 21), ("العشرون", 20),
+    ("التاسع عشر", 19), ("الثامن عشر", 18), ("السابع عشر", 17),
+    ("السادس عشر", 16), ("الخامس عشر", 15), ("الرابع عشر", 14),
+    ("الثالث عشر", 13), ("الثاني عشر", 12), ("الحادي عشر", 11),
+    ("العاشر", 10), ("التاسع", 9), ("الثامن", 8), ("السابع", 7),
+    ("السادس", 6), ("الخامس", 5), ("الرابع", 4), ("الثالث", 3),
+    ("الثاني", 2), ("الأول", 1), ("الاول", 1),
+]
+
+
+def detect_level_num(text: str, url: str = "") -> int:
+    combined = f"{url} {text}"
+    patterns = [
+        r"python[\-_a-z]*0?(\d{1,2})",
+        r"level[\-_/\s]*0?(\d{1,2})",
+        r"chapter[\-_/\s]*0?(\d{1,2})",
+        r"المستوى\s*(?:ال)?(\d{1,2})",
+        r"مستوى\s*(\d{1,2})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, combined, flags=re.IGNORECASE)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 60:
+                return num
+    for word, num in ARABIC_ORDINALS:
+        if word in combined:
+            return num
+    return 0
+
+
+def detect_lesson_num(text: str, url: str = "") -> int:
+    combined = f"{url} {text}"
+    patterns = [
+        r"lesson[\-_/\s]*0?(\d{1,2})",
+        r"question[\-_/\s]*0?(\d{1,2})",
+        r"الدرس\s*(\d{1,2})",
+        r"التدريب\s*(\d{1,2})",
+        r"السؤال\s*(\d{1,2})",
+        r"سؤال\s*(\d{1,2})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, combined, flags=re.IGNORECASE)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 40:
+                return num
+    return 0
+
+
+def looks_like_python_code(code: str) -> bool:
+    c = code.strip()
+    if len(c) < 4 or len(c) > 3000:
+        return False
+    bad_markers = ("<html", "<div", "<script", "function(", "document.", "window.", "margin:", "padding:", "{display:")
+    low = c.lower()
+    if any(b in low for b in bad_markers):
+        return False
+    py_markers = ("print(", "input(", "def ", "for ", "while ", "if ", "elif ", "else:", "import ", "range(", "=", "len(", "int(", "str(", "float(", "return ")
+    return any(m in c for m in py_markers)
+
+
+class ArticleParser(HTMLParser):
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self.title = ""
+        self.in_title = False
+        self.links = []
+        self._cur_href = ""
+        self._cur_a_text = []
+        self.in_code = False
+        self.code_depth = 0
+        self.code_buf = []
+        self.in_heading = False
+        self.heading_buf = []
+        self.last_context = ""
+        self.blocks = []
+        self.plain_lines = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag in ("script", "style", "noscript"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag == "title":
+            self.in_title = True
+        elif tag == "a" and a.get("href"):
+            self._cur_href = urljoin(self.base_url, a["href"])
+            self._cur_a_text = []
+        elif tag in ("pre", "code", "textarea"):
+            if not self.in_code:
+                self.in_code = True
+                self.code_buf = []
+            self.code_depth += 1
+        elif tag == "br":
+            if self.in_code:
+                self.code_buf.append("\n")
+            else:
+                self.plain_lines.append("\n")
+        elif tag in ("h1", "h2", "h3", "h4", "strong", "b", "p"):
+            self.in_heading = True
+            self.heading_buf = []
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("script", "style", "noscript"):
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if tag == "title":
+            self.in_title = False
+        elif tag == "a" and self._cur_href:
+            self.links.append((self._cur_href, "".join(self._cur_a_text).strip()))
+            self._cur_href = ""
+            self._cur_a_text = []
+        elif tag in ("pre", "code", "textarea") and self.in_code:
+            self.code_depth -= 1
+            if self.code_depth <= 0:
+                self.in_code = False
+                self.code_depth = 0
+                raw_code = html.unescape("".join(self.code_buf)).strip()
+                if looks_like_python_code(raw_code):
+                    self.blocks.append({
+                        "context": self.last_context[:300],
+                        "code": raw_code,
+                    })
+                self.code_buf = []
+        elif tag in ("h1", "h2", "h3", "h4", "strong", "b", "p") and self.in_heading:
+            self.in_heading = False
+            txt = re.sub(r"\s+", " ", html.unescape("".join(self.heading_buf))).strip()
+            if len(txt) >= 3:
+                self.last_context = txt
+                self.plain_lines.append(txt)
+            self.heading_buf = []
+
+    def handle_data(self, data):
+        if self._skip_depth > 0:
+            return
+        if self.in_title:
+            self.title += data.strip()
+        if self._cur_href:
+            self._cur_a_text.append(data)
+        if self.in_code:
+            self.code_buf.append(data)
+        elif self.in_heading:
+            self.heading_buf.append(data)
+
+
+async def fetch_html_smart(url: str, http_client: httpx.AsyncClient, page=None) -> str:
     try:
-        pwd = page.locator("input[type='password']").first
-        await pwd.wait_for(state="visible", timeout=10000)
-
-        user_input = page.locator(
-            "input[type='text'], input[type='email'], input[name*='user'], input[name*='id'], input[name*='login'], input:not([type])"
-        ).first
-        await user_input.fill(username)
-        await pwd.fill(password)
-
-        submit = page.locator("button[type='submit'], input[type='submit']").first
-        if await submit.count() > 0:
-            await submit.click()
-        else:
-            await pwd.press("Enter")
-
-        log("تم إرسال بيانات الدخول — جاري انتظار تحميل الحساب...")
-        await page.wait_for_timeout(5000)
+        r = await http_client.get(url, timeout=20.0)
+        if r.status_code == 200 and len(r.text) > 500:
+            return r.text
     except Exception:
-        log("لم تظهر خانات دخول تقليدية فوراً؛ سيتولى الذكاء الاصطناعي فحص الشاشة.")
+        pass
+    if page is not None:
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+            await page.wait_for_timeout(2500)
+            return await page.content()
+        except Exception:
+            pass
+    return ""
+
+
+async def build_python_bank():
+    print("جاري بناء قاعدة إجابات بايثون المحلية (answers_python.json)...", flush=True)
+    entries = []
+    seen_codes = set()
+    browser = None
+    pw = None
+    page = None
+
+    async with httpx.AsyncClient(headers=BROWSER_HEADERS, follow_redirects=True) as client:
+        hub_html = await fetch_html_smart(PYTHON_HUB_URL, client)
+        if not hub_html:
+            print("الموقع يحتاج متصفحاً لجلب الروابط — جاري استخدام Playwright...", flush=True)
+            pw = await async_playwright().start()
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            page = await browser.new_page()
+            hub_html = await fetch_html_smart(PYTHON_HUB_URL, client, page)
+
+        hub_parser = ArticleParser(PYTHON_HUB_URL)
+        hub_parser.feed(hub_html)
+
+        candidate_urls = []
+        seen_urls = set()
+        for href, text in hub_parser.links:
+            clean = href.split("#")[0].split("?")[0]
+            low = clean.lower()
+            if (
+                "efrah7.com/" in low
+                and low.endswith(".html")
+                and clean != PYTHON_HUB_URL
+                and not any(x in low for x in ("/search", "/p/", "privacy", "contact", "about"))
+                and any(k in (low + " " + text.lower()) for k in ("python", "بايثون", "المستوى", "qureo"))
+            ):
+                if clean not in seen_urls:
+                    seen_urls.add(clean)
+                    candidate_urls.append((clean, text))
+
+        print(f"تم العثور على {len(candidate_urls)} رابط مستوى بايثون في الدليل.", flush=True)
+
+        # معالجة صفحة الدليل نفسها إن كان بها أكواد مباشرة
+        for idx, blk in enumerate(hub_parser.blocks, 1):
+            key = (0, blk["code"])
+            if key not in seen_codes:
+                seen_codes.add(key)
+                entries.append({
+                    "id": len(entries) + 1,
+                    "level": detect_level_num(blk["context"]),
+                    "lesson": idx,
+                    "title": blk["context"],
+                    "code": blk["code"],
+                    "source": PYTHON_HUB_URL,
+                })
+
+        for i, (u, link_text) in enumerate(candidate_urls[:35], 1):
+            art_html = await fetch_html_smart(u, client, page)
+            if not art_html:
+                continue
+            p = ArticleParser(u)
+            p.feed(art_html)
+            lvl = detect_level_num(f"{p.title} {link_text}", u)
+            added_here = 0
+            for idx, blk in enumerate(p.blocks, 1):
+                norm_code = blk["code"].strip()
+                key = (lvl, norm_code)
+                if key in seen_codes:
+                    continue
+                seen_codes.add(key)
+                lesson_num = detect_lesson_num(blk["context"]) or idx
+                entries.append({
+                    "id": len(entries) + 1,
+                    "level": lvl,
+                    "lesson": lesson_num,
+                    "title": f"{p.title} | {blk['context']}"[:260],
+                    "code": norm_code,
+                    "source": u,
+                })
+                added_here += 1
+            print(f"[{i}/{len(candidate_urls[:35])}] المستوى {lvl or '?'} -> تم حفظ {added_here} كود", flush=True)
+
+        # مصدر إضافي سريع للأكواد إن كان متاحاً
+        extra_html = await fetch_html_smart(EXTRA_PYTHON_URL, client, page)
+        if extra_html:
+            ep = ArticleParser(EXTRA_PYTHON_URL)
+            ep.feed(extra_html)
+            for idx, blk in enumerate(ep.blocks, 1):
+                lvl = detect_level_num(blk["context"])
+                key = (lvl, blk["code"].strip())
+                if key not in seen_codes:
+                    seen_codes.add(key)
+                    entries.append({
+                        "id": len(entries) + 1,
+                        "level": lvl,
+                        "lesson": detect_lesson_num(blk["context"]) or idx,
+                        "title": blk["context"][:200],
+                        "code": blk["code"].strip(),
+                        "source": EXTRA_PYTHON_URL,
+                    })
+
+    if browser:
+        await browser.close()
+    if pw:
+        await pw.stop()
+
+    with open(BANK_FILE, "w", encoding="utf-8") as f:
+        json.dump(entries, f, ensure_ascii=False, indent=2)
+
+    levels_found = sorted({e["level"] for e in entries if e["level"] > 0})
+    print("=" * 45, flush=True)
+    print(f"تم إنشاء {BANK_FILE} بنجاح!", flush=True)
+    print(f"إجمالي الأكواد المحفوظة: {len(entries)} كود", flush=True)
+    print(f"المستويات المغطاة ({len(levels_found)}): {levels_found}", flush=True)
+    print("=" * 45, flush=True)
+
+
+def load_python_bank():
+    if not os.path.exists(BANK_FILE):
+        return []
+    try:
+        with open(BANK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def tokenize(text: str):
+    return set(re.findall(r"[a-zA-Z0-9\u0621-\u064A]{2,}", text.lower()))
+
+
+def find_local_python_solution(bank: list, page_text: str, url: str, tried_ids: set):
+    if not bank:
+        return None
+    cur_lvl = detect_level_num(page_text, url)
+    cur_lesson = detect_lesson_num(page_text, url)
+    page_tokens = tokenize(page_text[:2000])
+
+    best_item = None
+    best_score = -1
+
+    for item in bank:
+        if item.get("id") in tried_ids:
+            continue
+        score = 0
+        if cur_lvl and item.get("level") == cur_lvl:
+            score += 50
+        elif cur_lvl and item.get("level") and item.get("level") != cur_lvl:
+            continue
+
+        if cur_lesson and item.get("lesson") == cur_lesson:
+            score += 30
+
+        item_tokens = tokenize(item.get("title", ""))
+        overlap = len(page_tokens & item_tokens)
+        score += min(overlap * 3, 25)
+
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item and best_score >= 50:
+        return best_item
+    return None
+
+
+async def has_code_editor(page):
+    selectors = [
+        ".monaco-editor",
+        ".CodeMirror",
+        ".ace_editor",
+        "textarea",
+        "[contenteditable='true']",
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0 and await loc.is_visible(timeout=800):
+                return sel
+        except Exception:
+            pass
+    return None
+
+
+async def inject_code_and_run(page, editor_sel: str, code: str):
+    loc = page.locator(editor_sel).first
+    await loc.click(timeout=3000)
+    await page.wait_for_timeout(300)
+    await page.keyboard.press("Control+A")
+    await page.keyboard.press("Backspace")
+    await page.keyboard.insert_text(code)
+    await page.wait_for_timeout(700)
+
+    run_labels = ["تشغيل", "تحقق", "إرسال", "تأكيد", "اختبار", "Run", "Check", "Submit", "Execute", "حفظ"]
+    for label in run_labels:
+        try:
+            btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
+            if await btn.count() > 0 and await btn.is_visible(timeout=700):
+                await btn.click(timeout=2500)
+                log(f"تم الضغط على زر ({label}) لتشغيل وفحص الكود.")
+                await page.wait_for_timeout(3500)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def try_click_next_button(page):
+    next_labels = ["الدرس التالي", "التالي", "متابعة", "المتابعة", "Next", "Continue"]
+    for label in next_labels:
+        try:
+            btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
+            if await btn.count() > 0 and await btn.is_visible(timeout=600) and await btn.is_enabled():
+                await btn.click(timeout=2500)
+                log(f"تم الضغط تلقائياً على زر ({label}).")
+                await page.wait_for_timeout(2500)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def try_auto_login(page, username: str, password: str):
+    log("جاري انتظار تحميل عناصر صفحة الدخول...")
+    try:
+        await page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(3000)
+
+    # تشخيص سريع لمحتوى صفحة الدخول حتى نعرف بالضبط ما يظهر عليها
+    try:
+        body_preview = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
+        inp_count = await page.locator("input").count()
+        btn_count = await page.locator("button").count()
+        log(f"تشخيص الدخول | حقول: {inp_count} | أزرار: {btn_count} | النص: {body_preview}")
+    except Exception:
+        pass
+
+    # لو ظهرت شاشة ترحيب بها زر دخول قبل الخانات، نضغطه أولاً
+    if await page.locator("input").count() == 0:
+        for txt in ("تسجيل الدخول", "دخول", "Login", "Sign in", "Log in", "Student"):
+            try:
+                b = page.get_by_text(txt, exact=False).first
+                if await b.count() > 0 and await b.is_visible(timeout=1200):
+                    await b.click(timeout=3000)
+                    log(f"تم الضغط على زر الدخول الأولي: {txt}")
+                    await page.wait_for_timeout(4000)
+                    break
+            except Exception:
+                pass
+
+    # البحث في الصفحة الرئيسية وكل الـ iframes عن خانات الدخول
+    targets = [page] + list(page.frames)
+    for frame in targets:
+        try:
+            inputs = frame.locator("input:not([type='hidden']):not([type='checkbox']):not([type='radio'])")
+            cnt = await inputs.count()
+            if cnt == 0:
+                continue
+
+            pwd = frame.locator("input[type='password']").first
+            has_pwd = (await pwd.count() > 0)
+
+            user_input = frame.locator(
+                "input[type='text'], input[type='email'], input[type='tel'], input[name*='id' i], input[name*='user' i], input[name*='login' i], input:not([type])"
+            ).first
+
+            if await user_input.count() > 0:
+                await user_input.fill(username)
+                log("تم إدخال كود الطالب / اسم المستخدم.")
+            elif cnt >= 1:
+                await inputs.nth(0).fill(username)
+
+            if has_pwd:
+                await pwd.fill(password)
+                log("تم إدخال كلمة المرور.")
+            elif cnt >= 2:
+                await inputs.nth(1).fill(password)
+                log("تم إدخال كلمة المرور في الخانة الثانية.")
+            else:
+                # دخول على مرحلتين: نرسل الكود أولاً ثم ننتظر خانة كلمة المرور
+                await page.keyboard.press("Enter")
+                await page.wait_for_timeout(3500)
+                pwd2 = frame.locator("input[type='password']").first
+                if await pwd2.count() > 0:
+                    await pwd2.fill(password)
+                    log("تم إدخال كلمة المرور في المرحلة الثانية.")
+
+            submit = frame.locator("button[type='submit'], input[type='submit'], button").filter(
+                has_text=re.compile(r"دخول|login|sign\s*in|submit|التالي|next", re.IGNORECASE)
+            ).first
+            if await submit.count() > 0 and await submit.is_visible(timeout=1500):
+                await submit.click(timeout=3000)
+            else:
+                await page.keyboard.press("Enter")
+
+            log("تم إرسال بيانات الدخول — جاري انتظار فتح الحساب...")
+            await page.wait_for_timeout(6000)
+            return
+        except Exception:
+            continue
+
+    log("لم يتم إكمال الدخول التلقائي؛ سيواصل البوت فحص الشاشة.")
 
 
 async def execute_action(page, decision: dict):
@@ -132,7 +605,7 @@ async def run_automation(cfg: dict):
     STATE["logs"] = []
 
     language = cfg.get("language", "python")
-    subject = cfg.get("subject", "البرمجة")
+    subject = cfg.get("subject", "البرمجة — بايثون")
     solver_api = cfg.get("solver_api", "https://moosama-10.vercel.app/api/solve")
     target_url = (
         "https://egy.app.spx-learning-square.com/login"
@@ -140,11 +613,16 @@ async def run_automation(cfg: dict):
         else "https://me-portal.qureo.education/"
     )
 
+    python_bank = load_python_bank() if language == "python" else []
+    if language == "python":
+        log(f"قاعدة إجابات بايثون المحلية: تم تحميل {len(python_bank)} كود جاهز (بدون استهلاك API).")
+
     STATE["current_url"] = target_url
     STATE["phase"] = f"جاري فتح المنصة ({subject})..."
     log(f"بدء التشغيل التلقائي | {cfg.get('year')} | {cfg.get('track')} | {subject}")
 
     browser = None
+    tried_per_url = {}
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(
@@ -164,7 +642,6 @@ async def run_automation(cfg: dict):
 
             log(f"فتح الرابط: {target_url}")
             await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(4000)
             STATE["current_url"] = page.url
             STATE["progress"] = 15
 
@@ -172,7 +649,7 @@ async def run_automation(cfg: dict):
             STATE["current_url"] = page.url
             STATE["progress"] = 25
 
-            max_steps = 40
+            max_steps = 60
             async with httpx.AsyncClient(timeout=50.0) as http_client:
                 for step in range(1, max_steps + 1):
                     if STATE["stop_requested"]:
@@ -180,23 +657,40 @@ async def run_automation(cfg: dict):
                         STATE["phase"] = "تم الإيقاف يدوياً"
                         break
 
-                    STATE["current_url"] = page.url
-                    STATE["phase"] = f"الخطوة {step}: تحليل الشاشة بواسطة Gemini AI..."
-
-                    img_bytes = await page.screenshot(type="jpeg", quality=65)
-                    img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-
+                    cur_url = page.url
+                    STATE["current_url"] = cur_url
                     try:
                         page_text = await page.inner_text("body")
                     except Exception:
                         page_text = ""
+
+                    # 1) محاولة الحل الفوري من قاعدة إجابات بايثون المحلية أولاً (صفر أخطاء 503)
+                    if language == "python" and python_bank:
+                        editor_sel = await has_code_editor(page)
+                        if editor_sel:
+                            tried_ids = tried_per_url.setdefault(cur_url, set())
+                            match = find_local_python_solution(python_bank, page_text, cur_url, tried_ids)
+                            if match:
+                                tried_ids.add(match["id"])
+                                STATE["phase"] = f"الخطوة {step}: حل فوري من قاعدة بايثون (المستوى {match['level']})..."
+                                log(f"[بنك بايثون] مطابقة المستوى {match['level']} - الدرس {match['lesson']} | كتابة الكود محلياً.")
+                                await inject_code_and_run(page, editor_sel, match["code"])
+                                await try_click_next_button(page)
+                                STATE["steps_done"] = step
+                                STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+                                continue
+
+                    # 2) الاحتياطي: استدعاء Gemini AI للشاشات والقوائم غير الموجودة في البنك المحلي
+                    STATE["phase"] = f"الخطوة {step}: تحليل الشاشة بواسطة Gemini AI..."
+                    img_bytes = await page.screenshot(type="jpeg", quality=65)
+                    img_b64 = base64.b64encode(img_bytes).decode("utf-8")
 
                     resp = await http_client.post(
                         solver_api,
                         json={
                             "image_b64": img_b64,
                             "page_text": page_text[:3500],
-                            "url": page.url,
+                            "url": cur_url,
                             "subject": subject,
                             "language": language,
                             "year": cfg.get("year", ""),
@@ -206,8 +700,9 @@ async def run_automation(cfg: dict):
                     )
                     res_json = resp.json()
                     if not res_json.get("ok"):
-                        log(f"خطأ من محرك Gemini: {res_json.get('error')}")
-                        await page.wait_for_timeout(4000)
+                        err_txt = str(res_json.get("error", ""))
+                        log(f"تنبيه مؤقت من Gemini: {err_txt[:140]}")
+                        await page.wait_for_timeout(5000)
                         continue
 
                     decision = res_json["decision"]
@@ -221,15 +716,15 @@ async def run_automation(cfg: dict):
                     if action == "done":
                         STATE["phase"] = "اكتملت الجلسة بنجاح"
                         STATE["progress"] = 100
-                        log("أنهى الذكاء الاصطناعي المهام المتاحة.")
+                        log("أنهى البوت المهام المتاحة.")
                         break
 
                     await execute_action(page, decision)
 
             if not STATE["stop_requested"] and STATE["progress"] < 100:
-                STATE["phase"] = "اكتمل الحد الأقصى للخطوات في هذه الجلسة"
+                STATE["phase"] = "اكتملت الدورة الحالية"
                 STATE["progress"] = 100
-                log("انتهت الدورة الحالية (يمكنك الضغط على البدء مرة أخرى للاستكمال).")
+                log("انتهت الدورة الحالية (يمكنك البدء مرة أخرى للاستكمال).")
 
     except Exception as e:
         log(f"خطأ أثناء التشغيل: {str(e)}")
@@ -245,7 +740,7 @@ async def run_automation(cfg: dict):
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    return {"ok": True, "python_bank_count": len(load_python_bank())}
 
 
 @app.get("/status")
@@ -268,3 +763,8 @@ async def stop():
     STATE["stop_requested"] = True
     log("تم استلام أمر الإيقاف...")
     return {"ok": True}
+
+
+if __name__ == "__main__":
+    if "--build-python" in sys.argv:
+        asyncio.run(build_python_bank())
