@@ -38,8 +38,8 @@ ACTIVE_TASK = None
 def log(msg: str):
     t = datetime.now().strftime("%H:%M:%S")
     STATE["logs"].append(f"[{t}] {msg}")
-    if len(STATE["logs"]) > 180:
-        STATE["logs"] = STATE["logs"][-180:]
+    if len(STATE["logs"]) > 200:
+        STATE["logs"] = STATE["logs"][-200:]
     print(f"[{t}] {msg}", flush=True)
 
 
@@ -56,49 +56,75 @@ ARABIC_ORDINALS = [
 
 
 def detect_level_num(text: str, url: str = "") -> int:
-    combined = f"{url} {text}"
-    patterns = [
-        r"python[\-_a-z]*0?(\d{1,2})",
-        r"level[\-_/\s]*0?(\d{1,2})",
-        r"chapter[\-_/\s]*0?(\d{1,2})",
-        r"stage[\-_/\s]*0?(\d{1,2})",
-        r"المستوى\s*(?:ال)?(\d{1,2})",
-        r"المستوي\s*(?:ال)?(\d{1,2})",
-        r"الفصل\s*(?:ال)?(\d{1,2})",
-        r"مستوى\s*(\d{1,2})",
+    # 1) قراءة رقم الفصل أو المستوى من النص العربي أولاً (مثل: [الفصل 25])
+    ar_patterns = [
+        r"الفصل\s*(?:ال)?(\d{1,2})\b",
+        r"المستو[ىي]\s*(?:ال)?(\d{1,2})\b",
+        r"مستوى\s*(\d{1,2})\b",
     ]
-    for pat in patterns:
+    for pat in ar_patterns:
+        m = re.search(pat, text)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 60:
+                return num
+
+    # 2) قراءة رقم الفصل من رابط QUREO (مثل: chapter/511025 -> 25)
+    m_qureo = re.search(r"chapter/\d{4}(\d{2})\b", url, flags=re.IGNORECASE)
+    if m_qureo:
+        num = int(m_qureo.group(1))
+        if 1 <= num <= 60:
+            return num
+
+    combined = f"{url} {text}"
+    en_patterns = [
+        r"(?:python|level|chapter|stage)[\-_/\s]*0?(\d{1,2})\b",
+    ]
+    for pat in en_patterns:
         m = re.search(pat, combined, flags=re.IGNORECASE)
         if m:
             num = int(m.group(1))
             if 1 <= num <= 60:
                 return num
+
     for word, num in ARABIC_ORDINALS:
-        if word in combined:
+        if word in text:
             return num
     return 0
 
 
 def detect_lesson_num(text: str, url: str = "") -> int:
-    combined = f"{url} {text}"
-    patterns = [
-        r"lesson[\-_/\s]*0?(\d{1,2})",
-        r"question[\-_/\s]*0?(\d{1,2})",
-        r"step[\-_/\s]*0?(\d{1,2})",
-        r"الدرس\s*(\d{1,2})",
-        r"التدريب\s*(\d{1,2})",
-        r"السؤال\s*(\d{1,2})",
-        r"سؤال\s*(\d{1,2})",
+    ar_patterns = [
+        r"الدرس\s*(?:ال)?(\d{1,2})\b",
+        r"التدريب\s*(?:ال)?(\d{1,2})\b",
+        r"السؤال\s*(?:ال)?(\d{1,2})\b",
+        r"سؤال\s*(\d{1,2})\b",
     ]
-    for pat in patterns:
+    for pat in ar_patterns:
+        m = re.search(pat, text)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 40:
+                return num
+
+    # قراءة رقم الدرس من رابط QUREO (مثل: lecture/511025010 -> 01)
+    m_lec = re.search(r"lecture/\d{6}(\d{2})\d\b", url, flags=re.IGNORECASE)
+    if m_lec:
+        num = int(m_lec.group(1))
+        if 1 <= num <= 40:
+            return num
+
+    combined = f"{url} {text}"
+    for pat in (r"(?:lesson|question|step)[\-_/\s]*0?(\d{1,2})\b",):
         m = re.search(pat, combined, flags=re.IGNORECASE)
         if m:
             num = int(m.group(1))
             if 1 <= num <= 40:
                 return num
+
     for prefix in ("الدرس", "السؤال", "التدريب"):
         for word, num in ARABIC_ORDINALS:
-            if f"{prefix} {word}" in combined:
+            if f"{prefix} {word}" in text:
                 return num
     return 0
 
@@ -123,7 +149,7 @@ def find_local_python_solution(bank: list, page_text: str, url: str, tried_ids: 
         return None
     cur_lvl = detect_level_num(page_text, url)
     cur_lesson = detect_lesson_num(page_text, url)
-    page_tokens = tokenize(page_text[:2200])
+    page_tokens = tokenize(page_text[:2500])
     quoted_strings = set(re.findall(r'["\']([^"\']{2,40})["\']', page_text))
 
     best_item = None
@@ -161,49 +187,104 @@ def find_local_python_solution(bank: list, page_text: str, url: str, tried_ids: 
     return None
 
 
-async def has_code_editor(page):
-    selectors = [
-        ".monaco-editor",
-        ".CodeMirror",
-        ".ace_editor",
-        "textarea",
-        "[contenteditable='true']",
-    ]
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if await loc.count() > 0 and await loc.is_visible(timeout=800):
-                return sel
-        except Exception:
-            pass
-    return None
+async def find_editable_code_editor(page):
+    """يبحث عن محرر أكواد فعلي قابل للكتابة (ويتجاهل محرر الأمثلة للقراءة فقط)."""
+    try:
+        info = await page.evaluate(r"""() => {
+            const sels = ['.monaco-editor', '.ace_editor', '.CodeMirror', 'textarea', '[contenteditable="true"]'];
+            const found = [];
+            for (const sel of sels) {
+                const nodes = Array.from(document.querySelectorAll(sel));
+                for (let idx = 0; idx < nodes.length; idx++) {
+                    const el = nodes[idx];
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 40) continue;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+
+                    const cls = (el.className || '').toString().toLowerCase();
+                    if (cls.includes('readonly') || cls.includes('read-only')) continue;
+                    if (el.hasAttribute('readonly') || el.hasAttribute('disabled') || el.getAttribute('aria-readonly') === 'true') continue;
+
+                    const ta = el.tagName.toLowerCase() === 'textarea' ? el : el.querySelector('textarea');
+                    if (ta && (ta.readOnly || ta.disabled || ta.getAttribute('aria-readonly') === 'true')) continue;
+
+                    // تجاهل محرر الأمثلة الذي بجانبه زر "إعادة تشغيل المثال"
+                    const parentTxt = (el.parentElement ? el.parentElement.innerText : '') || '';
+                    const isExample = parentTxt.includes('إعادة تشغيل المثال');
+
+                    found.push({
+                        sel: sel,
+                        idx: idx,
+                        isExample: isExample,
+                        x: Math.round(r.left + r.width / 2),
+                        y: Math.round(r.top + r.height / 2),
+                        w: Math.round(r.width),
+                        h: Math.round(r.height)
+                    });
+                }
+            }
+            return found;
+        }""")
+    except Exception:
+        info = []
+
+    if not info:
+        return None
+    # تفضيل المحرر غير المصنّف كمثال
+    non_ex = [x for x in info if not x["isExample"]]
+    return non_ex[0] if non_ex else None
 
 
-async def inject_code_and_run(page, editor_sel: str, code: str):
-    loc = page.locator(editor_sel).first
-    await loc.click(timeout=3000)
-    await page.wait_for_timeout(300)
+async def inject_code_and_run(page, editor_info: dict, code: str):
+    await page.mouse.click(editor_info["x"], editor_info["y"])
+    await page.wait_for_timeout(350)
     await page.keyboard.press("Control+A")
     await page.keyboard.press("Backspace")
     await page.keyboard.insert_text(code)
     await page.wait_for_timeout(700)
 
-    run_labels = ["تشغيل", "تحقق", "إرسال", "تأكيد", "اختبار", "Run", "Check", "Submit", "Execute", "حفظ"]
-    for label in run_labels:
-        try:
-            btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
-            if await btn.count() > 0 and await btn.is_visible(timeout=700):
-                await btn.click(timeout=2500)
-                log(f"تم الضغط على زر ({label}) لتشغيل وفحص الكود.")
+    # البحث عن زر التشغيل/التحقق الحقيقي مع استبعاد "إعادة تشغيل المثال"
+    run_keywords = (
+        "التحقق من الإجابة", "تحقق من الإجابة", "تشغيل الكود", "فحص الكود",
+        "إرسال الإجابة", "تأكيد الإجابة", "تحقق", "إرسال", "تأكيد", "اختبار",
+        "تشغيل", "run", "check", "submit", "execute",
+    )
+    skip_keywords = ("مثال", "إعادة", "reset", "example", "تلميح", "hint")
+
+    try:
+        btns = await page.evaluate(r"""() => {
+            const els = Array.from(document.querySelectorAll('button, [role="button"], a'));
+            const out = [];
+            for (const el of els) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 15 || r.height < 15) continue;
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!txt) continue;
+                out.push({txt, x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2)});
+            }
+            return out;
+        }""")
+    except Exception:
+        btns = []
+
+    for kw in run_keywords:
+        for b in btns:
+            low = b["txt"].lower()
+            if any(sk in low for sk in skip_keywords):
+                continue
+            if kw in low:
+                await page.mouse.click(b["x"], b["y"])
+                log(f"[بنك بايثون] تم الضغط على زر ({b['txt']}) لتشغيل وفحص الكود.")
                 await page.wait_for_timeout(3500)
                 return True
-        except Exception:
-            pass
     return False
 
 
 async def try_click_next_button(page):
-    next_labels = ["الدرس التالي", "التالي", "متابعة", "المتابعة", "Next", "Continue"]
+    next_labels = ["الدرس التالي", "السؤال التالي", "التالي", "متابعة", "المتابعة", "Next", "Continue"]
     for label in next_labels:
         try:
             btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
@@ -222,15 +303,19 @@ FORBIDDEN_NAV = (
     "tofas", "توفاس", "sprix portal", "رجوع", "back", "إلغاء", "cancel",
     "privacy", "terms", "الخصوصية", "الشروط", "تغيير اللغة", "language",
     "نسيت كلمة", "forgot", "إنشاء حساب", "register", "sign up",
-    "all rights reserved",
+    "all rights reserved", "الصفحة الرئيسية", "إعادة تشغيل المثال",
+    "إذا لم تفهم", "انظر إلى التلميح", "التلميح", "hint",
 )
 
 
 async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dict, logged_screens: set):
     cur_url = page.url
+    in_lesson = ("/chapter/" in cur_url or "/lecture/" in cur_url or "/exam/" in cur_url or "/challenge/" in cur_url)
+    in_course_home = ("/course/" in cur_url and not in_lesson)
+    in_portal = ("me-portal.qureo.education" in cur_url and "login" not in cur_url)
 
-    # 1) دخول مباشر لبطاقة Python أو JavaScript من بوابة QUREO الرئيسية
-    if "me-portal.qureo.education" in cur_url and "login" not in cur_url:
+    # 1) دخول مباشر لبطاقة Python أو JavaScript من البوابة الرئيسية فقط
+    if in_portal:
         target_course = "Python" if language == "python" else "JavaScript"
         portal_key = (cur_url, f"course:{target_course}")
         if nav_clicks.get(portal_key, 0) < 2:
@@ -268,7 +353,7 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
             except Exception as e:
                 log(f"[تصفح محلي] تعذر الضغط المباشر على {target_course}: {str(e)[:80]}")
 
-    # 2) فحص شامل للأزرار والروابط وكل البطاقات التفاعلية (cursor: pointer)
+    # 2) فحص شامل للأزرار والعناصر التفاعلية (بما فيها أزرار الأيقونات بدون نص)
     try:
         items = await page.evaluate(r"""() => {
             const all = Array.from(document.querySelectorAll('a, button, [role="button"], [onclick], div, li, span, p, img'));
@@ -286,19 +371,28 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
                 if (r.width < 12 || r.height < 12) continue;
                 if (r.width > 950 && r.height > 550) continue;
 
-                const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+                const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
                 const href = el.getAttribute('href') || '';
-                if (!txt && !href) continue;
+                const cls = (typeof el.className === 'string' ? el.className : '').slice(0, 80);
+
+                // التقاط أزرار الأيقونات حتى لو كانت بدون نص
+                if (!txt && !href) {
+                    if (!isNative && !el.querySelector('svg, img, i')) continue;
+                    if (r.width > 180 || r.height > 120) continue;
+                }
 
                 const cx = Math.round(r.left + r.width / 2);
                 const cy = Math.round(r.top + r.height / 2);
-                const dedup = `${txt.slice(0, 40)}@${Math.round(cx / 18)}@${Math.round(cy / 18)}`;
+                const label = txt || href || `[icon:${cls.slice(0, 28)}@${cx},${cy}]`;
+                const dedup = `${label.slice(0, 40)}@${Math.round(cx / 18)}@${Math.round(cy / 18)}`;
                 if (seen.has(dedup)) continue;
                 seen.add(dedup);
 
                 out.push({
                     txt: txt.slice(0, 90),
                     href: href.slice(0, 180),
+                    cls: cls,
+                    label: label.slice(0, 90),
                     x: cx,
                     y: cy
                 });
@@ -313,11 +407,17 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
     except Exception:
         snippet = ""
 
-    screen_sig = (cur_url, snippet[:60])
+    screen_sig = (cur_url, snippet[:70])
     if screen_sig not in logged_screens:
         logged_screens.add(screen_sig)
-        labels = [it["txt"] or it["href"] for it in items[:10]]
-        log(f"[تشخيص الصفحة] {cur_url} | عناصر: {len(items)} | أزرار: {labels} | نص: {snippet}")
+        # إظهار الأزرار المفيدة فقط (حتى 22 زراً) في التشخيص لنرى أزرار الدرس الحقيقية
+        useful_labels = [
+            it["label"] for it in items
+            if not any(h in it["label"].lower() for h in ("/qureo", "الصفحة الرئيسية", "إعادة تشغيل المثال", "465331718"))
+        ][:22]
+        lvl_d = detect_level_num(snippet, cur_url)
+        les_d = detect_lesson_num(snippet, cur_url)
+        log(f"[تشخيص الصفحة] {cur_url} | فصل:{lvl_d} درس:{les_d} | عناصر:{len(items)} | أزرار: {useful_labels}")
 
     best = None
     best_score = 0
@@ -325,43 +425,65 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
     for it in items:
         txt = it["txt"]
         href = it["href"]
+        cls = it["cls"].lower()
         low = f"{txt} {href}".lower()
 
         if any(bad in low for bad in FORBIDDEN_NAV):
             continue
 
-        key = (cur_url, txt or href)
+        # منع الخروج من الدرس أو الدورة إلى الشعار أو الصفحة الرئيسية للدورة
+        if href in ("/", "/QUREO", "/qureo") or "/qureo" in href.lower():
+            continue
+        if (in_lesson or in_course_home) and "/course/" in href.lower():
+            continue
+        if in_lesson and ("[الفصل" in txt or txt.isdigit() and len(txt) > 2):
+            continue
+
+        key = (cur_url, it["label"])
         if nav_clicks.get(key, 0) >= 2:
             continue
 
         score = 0
-        if language == "python" and ("python" in low or "بايثون" in low):
-            score += 120
-        elif language == "python" and ("javascript" in low or "جافاسكريبت" in low or "جافا سكريبت" in low):
-            continue
 
-        if any(k in low for k in (
-            "الدرس التالي", "ابدأ التعلم", "ابدأ الدرس", "متابعة التعلم", "استكمال",
-            "استمرار", "ابدأ الآن", "بدء", "ابدأ", "التالي", "متابعة", "تخطي",
-            "next", "continue", "resume", "start learning", "start", "enter", "play", "skip",
-            "موافق", "حسناً", "حسنا", "فهمت", "ok", "got it", "close", "إغلاق",
-            "الدخول إلى", "الانتقال إلى", "قائمة الدروس", "الدروس", "المستوى", "الفصل",
-            "level", "lesson", "chapter", "challenge", "تحدي", "التدريب",
-        )):
-            score += 85
-
-        if any(k in href.lower() for k in ("qureo", "python", "lesson", "chapter", "level", "course", "stage", "learn")):
-            score += 55
+        if in_lesson:
+            # أولوية عالية لأزرار التقدم والانتقال داخل الدرس نفسه
+            if any(k in low for k in (
+                "الدرس التالي", "السؤال التالي", "التحدي التالي", "الانتقال إلى",
+                "ابدأ السؤال", "ابدأ التحدي", "ابدأ الاختبار", "إجابة", "اختبار",
+                "التالي", "متابعة", "المتابعة", "استمرار", "استكمال", "تخطي",
+                "موافق", "حسناً", "حسنا", "فهمت", "إغلاق",
+                "next", "continue", "proceed", "ok", "got it", "skip", "close",
+            )):
+                score += 110
+            elif any(k in cls for k in ("next", "forward", "proceed", "arrow-right", "chevron-right", "submit", "continue")):
+                score += 90
+            elif "/lecture/" in href.lower() or "/exam/" in href.lower() or "/challenge/" in href.lower():
+                score += 80
+            # تجاهل أرقام الهيدر العلوية والتركيز على أزرار الأسفل إذا وجد زر أيقونة
+            elif not txt and it["y"] > 500 and ("btn" in cls or "button" in cls or "next" in cls or "arrow" in cls):
+                score += 65
+        else:
+            # داخل صفحة الدورة الرئيسية (قائمة الفصول والدروس)
+            if any(k in low for k in (
+                "بدء التعلم", "ابدأ التعلم", "متابعة التعلم", "استكمال", "استئناف",
+                "ابدأ الدرس", "الدرس التالي", "ابدأ الآن", "بدء", "ابدأ",
+                "start learning", "resume", "continue", "start",
+            )):
+                score += 110
+            elif "/chapter/" in href.lower() or "/lecture/" in href.lower():
+                score += 95
+            elif any(k in low for k in ("الدرس", "المستوى", "الفصل", "lesson", "chapter", "level")):
+                score += 75
 
         if score > best_score:
             best_score = score
             best = it
 
-    if best and best_score >= 55:
-        key = (cur_url, best["txt"] or best["href"])
+    if best and best_score >= 65:
+        key = (cur_url, best["label"])
         nav_clicks[key] = nav_clicks.get(key, 0) + 1
         pages_before = len(context.pages)
-        log(f"[تصفح محلي] الضغط على: {best['txt'] or best['href']}")
+        log(f"[تصفح محلي] الضغط على: {best['label']}")
         await page.mouse.click(best["x"], best["y"])
         await page.wait_for_timeout(3500)
 
@@ -598,23 +720,23 @@ async def run_automation(cfg: dict):
                     except Exception:
                         page_text = ""
 
-                    # 1) إذا ظهر محرر أكواد: حل فوري من قاعدة الـ 613 كوداً المحلية
+                    # 1) إذا ظهر محرر أكواد قابل للكتابة: حل فوري من قاعدة الـ 613 كوداً المحلية
                     if language == "python" and python_bank:
-                        editor_sel = await has_code_editor(page)
-                        if editor_sel:
+                        editor_info = await find_editable_code_editor(page)
+                        if editor_info:
                             tried_ids = tried_per_url.setdefault(cur_url, set())
                             match = find_local_python_solution(python_bank, page_text, cur_url, tried_ids)
                             if match:
                                 tried_ids.add(match["id"])
                                 STATE["phase"] = f"الخطوة {step}: حل فوري من قاعدة بايثون (المستوى {match['level']})..."
-                                log(f"[بنك بايثون] مطابقة المستوى {match['level']} - الدرس {match['lesson']} | كتابة الكود محلياً.")
-                                await inject_code_and_run(page, editor_sel, match["code"])
+                                log(f"[بنك بايثون] مطابقة الفصل {match['level']} - الدرس {match['lesson']} | كتابة الكود محلياً.")
+                                await inject_code_and_run(page, editor_info, match["code"])
                                 await try_click_next_button(page)
                                 STATE["steps_done"] = step
                                 STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
                                 continue
 
-                    # 2) تصفح محلي ذكي بدون Gemini AI
+                    # 2) تصفح محلي ذكي داخل الدرس أو الدورة بدون Gemini AI
                     nav_done, page = await try_local_qureo_navigate(page, context, language, nav_clicks, logged_screens)
                     if nav_done:
                         STATE["phase"] = f"الخطوة {step}: التنقل التلقائي داخل المنصة..."
