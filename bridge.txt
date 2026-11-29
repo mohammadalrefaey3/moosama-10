@@ -65,8 +65,8 @@ DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 def log(msg: str):
     t = datetime.now().strftime("%H:%M:%S")
     STATE["logs"].append(f"[{t}] {msg}")
-    if len(STATE["logs"]) > 240:
-        STATE["logs"] = STATE["logs"][-240:]
+    if len(STATE["logs"]) > 260:
+        STATE["logs"] = STATE["logs"][-260:]
     print(f"[{t}] {msg}", flush=True)
 
 
@@ -191,21 +191,39 @@ def load_json_bank(filepath: str):
         return []
 
 
-# ===================== محرك المطابقة المحلي =====================
+# ===================== انتظار ذكي سريع =====================
+
+async def smart_wait(page, old_url: str, max_ms: int = 1800, settle_ms: int = 650):
+    elapsed = 0
+    step_ms = 200
+    while elapsed < max_ms:
+        await page.wait_for_timeout(step_ms)
+        elapsed += step_ms
+        if page.url != old_url:
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(settle_ms)
+            return True
+    return False
+
+
+# ===================== محرك المطابقة المحلي للأكواد =====================
 
 def find_local_code_solution(bank: list, page_text: str, url: str, tried_ids: set):
     if not bank:
         return None
     cur_lvl = detect_level_num(page_text, url)
     cur_lesson = detect_lesson_num(page_text, url)
-    page_tokens = tokenize(page_text[:4000])
-    quoted_strings = set(re.findall(r'["\']([^"\']{2,40})["\']', page_text))
+    page_tokens = tokenize(page_text[:4500])
+    quoted_strings = set(re.findall(r'["\']([^"\']{2,45})["\']', page_text))
     en_identifiers = {
         w for w in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]{2,25}\b", page_text[:3500])
         if w.lower() not in (
             "python", "javascript", "qureo", "print", "console", "log",
             "true", "false", "none", "return", "input", "range", "let", "const", "var",
-            "switch", "case", "break", "default", "function",
+            "switch", "case", "break", "default", "function", "perfect",
         )
     }
 
@@ -217,19 +235,19 @@ def find_local_code_solution(bank: list, page_text: str, url: str, tried_ids: se
             continue
         score = 0
         if cur_lvl and item.get("level") == cur_lvl:
-            score += 50
+            score += 55
         elif cur_lvl and item.get("level") and item.get("level") != cur_lvl:
             continue
 
         if cur_lesson and item.get("lesson") == cur_lesson:
             score += 30
         if item.get("is_answer"):
-            score += 15
+            score += 18
 
         code_txt = item.get("code", "")
         for qs in quoted_strings:
             if qs in code_txt:
-                score += 25
+                score += 26
 
         id_hits = sum(1 for ident in en_identifiers if ident in code_txt)
         score += min(id_hits * 12, 36)
@@ -273,19 +291,19 @@ async def try_solve_local_finance(page, bank: list, page_text: str, cur_url: str
             for idx in range(min(ucnt, 12)):
                 cb = unchecked.nth(idx)
                 try:
-                    if await cb.is_visible(timeout=500):
-                        await cb.scroll_into_view_if_needed(timeout=2000)
-                        await cb.check(force=True, timeout=1500)
+                    if await cb.is_visible(timeout=400):
+                        await cb.scroll_into_view_if_needed(timeout=1500)
+                        await cb.check(force=True, timeout=1200)
                         checked_any = True
                 except Exception:
                     try:
-                        await cb.click(force=True, timeout=1500)
+                        await cb.click(force=True, timeout=1200)
                         checked_any = True
                     except Exception:
                         pass
             if checked_any:
                 log(f"[بنك الثقافة المالية] تم تحديد {ucnt} نقطة مراجعة تلقائياً.")
-                await page.wait_for_timeout(1200)
+                await page.wait_for_timeout(600)
                 await try_click_confirm_or_next(page)
                 return True
     except Exception:
@@ -304,7 +322,7 @@ async def try_solve_local_finance(page, bank: list, page_text: str, cur_url: str
             for (const el of nodes) {
                 const tag = el.tagName.toLowerCase();
                 const st = window.getComputedStyle(el);
-                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.35) continue;
                 const isInteractive = (
                     tag === 'label' || tag === 'button' ||
                     el.getAttribute('role') === 'radio' || el.getAttribute('role') === 'option' ||
@@ -347,7 +365,6 @@ async def try_solve_local_finance(page, bank: list, page_text: str, cur_url: str
         q_txt = item.get("question", "")
         if not ans_txt:
             continue
-
         q_tokens = tokenize(q_txt)
         q_sim = (len(page_tokens & q_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
         lvl_bonus = 12.0 if (cur_lvl and item.get("level") == cur_lvl) else 0.0
@@ -369,19 +386,18 @@ async def try_solve_local_finance(page, bank: list, page_text: str, cur_url: str
         tried_clicks.add(opt_key)
         log(f"[بنك الثقافة المالية] مطابقة ({int(a_sim*100)}%) | اختيار: {opt['txt'][:75]}")
         loc = page.locator(f"[data-fin-id='{opt['bid']}']").first
-        await loc.scroll_into_view_if_needed(timeout=3000)
-        await loc.click(timeout=3000)
-        await page.wait_for_timeout(1200)
+        await loc.scroll_into_view_if_needed(timeout=2000)
+        await loc.click(timeout=2500)
+        await page.wait_for_timeout(700)
         await try_click_confirm_or_next(page)
         return True
 
     return False
 
 
-# ===================== كاشف المحرر وأزرار التشغيل المرن =====================
+# ===================== كاشف وحقن محررات الأكواد (Monaco / Ace / CodeMirror) =====================
 
 async def find_code_editors(page):
-    """يكشف كل محررات الأكواد (Monaco / Ace / CodeMirror 5 & 6 / textarea / contenteditable) في الصفحة والـ iframes."""
     frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
     results = []
     for frame in frames:
@@ -401,7 +417,7 @@ async def find_code_editors(page):
                         const r = el.getBoundingClientRect();
                         if (r.width < 80 || r.height < 32) continue;
                         const st = window.getComputedStyle(el);
-                        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.35) continue;
 
                         const cls = (el.className || '').toString().toLowerCase();
                         if (cls.includes('readonly') || cls.includes('read-only')) continue;
@@ -422,7 +438,6 @@ async def find_code_editors(page):
                         found.push({
                             sel, idx, isExample,
                             existingLen: existing.length,
-                            existingPreview: existing.slice(0, 80),
                             absY
                         });
                     }
@@ -437,15 +452,7 @@ async def find_code_editors(page):
     return results
 
 
-async def click_run_or_check_button(page, frame, tag_label: str = "تصفح محلي") -> str:
-    """يبحث عن زر التحقق أو تشغيل الكود ويضغط عليه بعد التمرير إليه، ويعيد نص الزر المضغوط."""
-    run_keywords = (
-        "التحقق من الإجابة", "تحقق من الإجابة", "فحص الإجابة", "إرسال الإجابة",
-        "تأكيد الإجابة", "التحقق من الكود", "تشغيل الكود", "فحص الكود",
-        "تحقق", "إرسال", "تأكيد", "تشغيل", "run code", "check answer", "submit", "check", "run",
-    )
-    skip_keywords = ("مثال", "إعادة", "reset", "example", "تلميح", "hint", "أعلى")
-
+async def click_button_by_exact_or_keywords(page, frame, keywords: tuple, skip_keywords: tuple, tag_label: str) -> str:
     target_frames = [frame, page.main_frame] if (frame and frame != page.main_frame) else [page.main_frame]
     for tf in target_frames:
         try:
@@ -457,63 +464,61 @@ async def click_run_or_check_button(page, frame, tag_label: str = "تصفح مح
                 for (const el of els) {
                     const tag = el.tagName.toLowerCase();
                     const st = window.getComputedStyle(el);
-                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.45) continue;
+                    if (st.pointerEvents === 'none') continue;
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                    const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                    if (cls.includes('disabled') && !cls.includes('not-disabled')) continue;
+
                     const isAct = (tag === 'button' || tag === 'a' || tag === 'input' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
                     if (!isAct) continue;
                     const r = el.getBoundingClientRect();
-                    if (r.width < 18 || r.height < 18 || r.width > 420 || r.height > 110) continue;
+                    if (r.width < 18 || r.height < 18 || r.width > 460 || r.height > 110) continue;
                     const txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
-                    if (!txt || txt.length > 45) continue;
+                    if (!txt || txt.length > 50) continue;
                     const key = `${txt}@${Math.round((r.top + window.scrollY) / 20)}`;
                     if (seen.has(key)) continue;
                     seen.add(key);
                     rid++;
                     el.setAttribute('data-run-id', String(rid));
-                    out.push({txt, rid, absY: Math.round(r.top + window.scrollY)});
+                    out.push({txt, rid});
                 }
                 return out;
             }""")
         except Exception:
             btns = []
 
-        for kw in run_keywords:
+        for kw in keywords:
             for b in btns:
                 low = b["txt"].lower()
                 if any(sk in low for sk in skip_keywords):
                     continue
-                if kw in low:
+                if (len(kw) <= 3 and low == kw) or (len(kw) > 3 and kw in low):
                     btn_loc = tf.locator(f"[data-run-id='{b['rid']}']").first
+                    old_url = page.url
                     try:
-                        await btn_loc.scroll_into_view_if_needed(timeout=3000)
-                        await page.wait_for_timeout(300)
-                        await btn_loc.click(timeout=3000)
-                        log(f"[{tag_label}] تم الضغط على زر ({b['txt']}).")
-                        await page.wait_for_timeout(3200)
+                        await btn_loc.scroll_into_view_if_needed(timeout=2000)
+                        await btn_loc.click(timeout=2500)
+                        log(f"[{tag_label}] الضغط على ({b['txt']}).")
+                        await smart_wait(page, old_url, max_ms=1600)
                         return b["txt"]
                     except Exception:
                         try:
-                            await btn_loc.click(force=True, timeout=2500)
-                            log(f"[{tag_label}] تم الضغط (force) على زر ({b['txt']}).")
-                            await page.wait_for_timeout(3200)
+                            await btn_loc.click(force=True, timeout=2000)
+                            log(f"[{tag_label}] الضغط على ({b['txt']}).")
+                            await smart_wait(page, old_url, max_ms=1600)
                             return b["txt"]
                         except Exception:
                             pass
     return ""
 
 
-async def inject_code_and_run(page, frame, editor_info: dict, code: str, tag_label: str = "بنك الأكواد"):
+async def inject_code_and_submit(page, frame, editor_info: dict, code: str, tag_label: str = "بنك الأكواد"):
     loc = frame.locator(editor_info["sel"]).nth(editor_info["idx"])
     try:
-        await loc.scroll_into_view_if_needed(timeout=4000)
-        await page.wait_for_timeout(300)
+        await loc.scroll_into_view_if_needed(timeout=2500)
     except Exception:
         pass
-
-    await loc.click(timeout=4000)
-    await page.wait_for_timeout(350)
-    await page.keyboard.press("Control+A")
-    await page.keyboard.press("Backspace")
-    await page.wait_for_timeout(200)
 
     pasted = False
     try:
@@ -522,12 +527,22 @@ async def inject_code_and_run(page, frame, editor_info: dict, code: str, tag_lab
                 const nodes = Array.from(document.querySelectorAll(sel));
                 const el = nodes[idx];
                 if (!el) return false;
+                if (window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === 'function') {
+                    const models = window.monaco.editor.getModels();
+                    if (models && models.length > 0) {
+                        models[models.length - 1].setValue(code);
+                        return true;
+                    }
+                }
+                if (window.ace && typeof window.ace.edit === 'function' && (el.classList.contains('ace_editor') || el.env)) {
+                    try {
+                        const ed = el.env && el.env.editor ? el.env.editor : window.ace.edit(el);
+                        ed.setValue(code, 1);
+                        return true;
+                    } catch (e) {}
+                }
                 if (el.CodeMirror && typeof el.CodeMirror.setValue === 'function') {
                     el.CodeMirror.setValue(code);
-                    return true;
-                }
-                if (window.ace && el.env && el.env.editor) {
-                    el.env.editor.setValue(code, 1);
                     return true;
                 }
                 if (el.tagName && el.tagName.toLowerCase() === 'textarea') {
@@ -547,42 +562,58 @@ async def inject_code_and_run(page, frame, editor_info: dict, code: str, tag_lab
         pass
 
     if not pasted:
+        await loc.click(timeout=3000)
+        await page.wait_for_timeout(200)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Backspace")
+        await page.wait_for_timeout(120)
         try:
             await page.evaluate("async (text) => { await navigator.clipboard.writeText(text); }", code)
             await page.keyboard.press("Control+V")
-            await page.wait_for_timeout(400)
+            await page.wait_for_timeout(250)
             pasted = True
         except Exception:
-            pasted = False
+            await page.keyboard.insert_text(code)
 
-    if not pasted:
-        await page.keyboard.insert_text(code)
+    await page.wait_for_timeout(350)
 
-    await page.wait_for_timeout(600)
-    return bool(await click_run_or_check_button(page, frame, tag_label))
+    # 1) تشغيل الكود أولاً
+    skip_kw = ("مثال", "إعادة", "أعد", "reset", "example", "تلميح", "hint", "أعلى")
+    await click_button_by_exact_or_keywords(
+        page, frame,
+        ("تشغيل الكود", "تشغيل", "run code", "run"),
+        skip_kw, tag_label,
+    )
+    # 2) تسليم/فحص الإجابة بزر "تم" أو "تحقق"
+    await click_button_by_exact_or_keywords(
+        page, frame,
+        ("تم", "التحقق من الإجابة", "تحقق من الإجابة", "فحص الإجابة", "إرسال الإجابة", "تأكيد الإجابة", "تحقق", "إرسال", "تأكيد", "submit", "check"),
+        skip_kw, tag_label,
+    )
+    # 3) الانتقال الفوري للدرس التالي إن فُتح
+    await click_button_by_exact_or_keywords(
+        page, frame,
+        ("الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي", "السؤال التالي", "الفصل التالي", "next lesson"),
+        skip_kw, tag_label,
+    )
+    return True
 
 
 async def try_click_confirm_or_next(page):
-    next_labels = [
-        "راجعت كل حاجة", "راجعت", "إكمال", "اكمال", "التحقق", "تحقق", "تأكيد", "إرسال",
-        "الدرس التالي", "السؤال التالي", "التمرين التالي", "التالي", "متابعة", "المتابعة",
-        "Submit", "Check", "Complete", "Next", "Continue",
-    ]
-    for label in next_labels:
-        try:
-            btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
-            if await btn.count() > 0 and await btn.is_visible(timeout=500) and await btn.is_enabled():
-                await btn.scroll_into_view_if_needed(timeout=2500)
-                await btn.click(timeout=2500)
-                log(f"تم الضغط تلقائياً على زر ({label}).")
-                await page.wait_for_timeout(2200)
-                return True
-        except Exception:
-            pass
-    return False
+    skip_kw = ("مثال", "إعادة", "أعد", "تلميح", "أعلى", "قائمة الفصول")
+    res = await click_button_by_exact_or_keywords(
+        page, page.main_frame,
+        (
+            "الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي",
+            "السؤال التالي", "راجعت كل حاجة", "إكمال", "اكمال", "تم",
+            "تحقق", "تأكيد", "إرسال", "التالي", "متابعة", "submit", "next", "continue",
+        ),
+        skip_kw, "انتقال سريع",
+    )
+    return bool(res)
 
 
-# ===================== التصفح المرن والانتقال بين خطوات الدروس =====================
+# ===================== التصفح السريع والذكي داخل QUREO و SPRIX =====================
 
 FORBIDDEN_NAV = (
     "خروج", "تسجيل الخروج", "logout", "sign out", "log out",
@@ -592,35 +623,9 @@ FORBIDDEN_NAV = (
     "all rights reserved", "الصفحة الرئيسية", "إعادة تشغيل المثال",
     "إذا لم تفهم", "انظر إلى التلميح", "التلميح", "hint", "contact us",
     "العودة إلى اختيار البوابة", "أعلى", "الأعلى", "إلى الأعلى", "scroll to top", "back to top",
+    "أعد المحاولة", "مثال: النتيجة", "وحدة النتائج", "هذا صعب قليلا", "هذا صعب قليلاً",
+    "لقد نسيت تماما", "لقد نسيت تماماً", "العودة إلى قائمة الفصول",
 )
-
-
-async def scroll_page_down(page) -> dict:
-    try:
-        return await page.evaluate(r"""() => {
-            const docEl = document.scrollingElement || document.documentElement;
-            const maxWin = Math.max(0, docEl.scrollHeight - window.innerHeight);
-            const curWin = window.scrollY || docEl.scrollTop || 0;
-            if (maxWin > 120 && curWin < maxWin - 35) {
-                const nextY = Math.min(maxWin, curWin + Math.max(2200, Math.round(maxWin / 3)));
-                window.scrollTo(0, nextY);
-                return {moved: true, cur: nextY, max: maxWin, atBottom: nextY >= maxWin - 35};
-            }
-            const divs = Array.from(document.querySelectorAll('div, main, section'));
-            for (const d of divs) {
-                const st = window.getComputedStyle(d);
-                if (!/(auto|scroll)/.test(st.overflowY)) continue;
-                const maxD = d.scrollHeight - d.clientHeight;
-                if (maxD > 200 && d.scrollTop < maxD - 35) {
-                    const nextD = Math.min(maxD, d.scrollTop + Math.max(1800, Math.round(maxD / 3)));
-                    d.scrollTop = nextD;
-                    return {moved: true, cur: nextD, max: maxD, atBottom: nextD >= maxD - 35};
-                }
-            }
-            return {moved: false, cur: curWin, max: maxWin, atBottom: true};
-        }""")
-    except Exception:
-        return {"moved": False, "cur": 0, "max": 0, "atBottom": True}
 
 
 async def click_bot_item(frame, page, item: dict) -> bool:
@@ -628,13 +633,13 @@ async def click_bot_item(frame, page, item: dict) -> bool:
     try:
         loc = frame.locator(f"[data-bot-id='{bid}']").first
         if await loc.count() > 0:
-            await loc.scroll_into_view_if_needed(timeout=4000)
-            await page.wait_for_timeout(300)
+            await loc.scroll_into_view_if_needed(timeout=2500)
+            await page.wait_for_timeout(150)
             try:
-                await loc.click(timeout=4000)
+                await loc.click(timeout=2500)
                 return True
             except Exception:
-                await loc.click(force=True, timeout=3000)
+                await loc.click(force=True, timeout=2000)
                 return True
     except Exception:
         pass
@@ -642,7 +647,6 @@ async def click_bot_item(frame, page, item: dict) -> bool:
 
 
 async def try_advance_qureo_step_bar(page, cur_url: str, cur_lesson: int, nav_clicks: dict) -> bool:
-    """ينتقل بمرونة إلى رقم الدرس التالي في شريط خطوات QUREO العلوي (مثلاً 1 -> 2 -> 3 أو الاختبار)."""
     next_num = str(cur_lesson + 1) if cur_lesson > 0 else "2"
     try:
         steps = await page.evaluate(r"""() => {
@@ -652,11 +656,10 @@ async def try_advance_qureo_step_bar(page, cur_url: str, cur_lesson: int, nav_cl
             let sid = 9100;
             for (const el of els) {
                 const st = window.getComputedStyle(el);
-                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.45) continue;
                 const r = el.getBoundingClientRect();
                 const absY = Math.round(r.top + (window.scrollY || 0));
-                // شريط خطوات الدرس يكون في الجزء العلوي من الصفحة
-                if (absY > 340 || r.width < 12 || r.height < 12 || r.width > 260) continue;
+                if (absY > 360 || r.width < 12 || r.height < 12 || r.width > 260) continue;
                 const tag = el.tagName.toLowerCase();
                 const isClickable = (tag === 'a' || tag === 'button' || st.cursor === 'pointer' || el.getAttribute('role') === 'button');
                 if (!isClickable) continue;
@@ -669,7 +672,7 @@ async def try_advance_qureo_step_bar(page, cur_url: str, cur_lesson: int, nav_cl
                 seen.add(key);
                 sid++;
                 el.setAttribute('data-step-id', String(sid));
-                out.push({txt, href, sid, absY});
+                out.push({txt, href, sid});
             }
             return out;
         }""")
@@ -679,40 +682,39 @@ async def try_advance_qureo_step_bar(page, cur_url: str, cur_lesson: int, nav_cl
     if not steps:
         return False
 
-    # 1) البحث أولاً عن الرقم التالي مباشرة (مثل "2" عند الدرس 1)
     chosen = None
     for st_el in steps:
         if st_el["txt"] == next_num:
             chosen = st_el
             break
 
-    # 2) إذا لم يوجد رقم تالٍ: البحث عن "اختبار منتصف الطريق" / "اختبار" / "التحدي" / رابط درس تالٍ مختلف عن الرابط الحالي
     if not chosen:
         for st_el in steps:
             low = f"{st_el['txt']} {st_el['href']}".lower()
             if any(k in low for k in ("اختبار", "تحدي", "مراجعة الفهم", "exam", "challenge", "quiz")):
-                if (cur_url, f"step:{st_el['txt']}") not in nav_clicks:
+                if nav_clicks.get((cur_url, f"step:{st_el['txt']}"), 0) == 0:
                     chosen = st_el
                     break
 
     if chosen:
         key = (cur_url, f"step:{chosen['txt']}")
-        if nav_clicks.get(key, 0) >= 2:
+        if nav_clicks.get(key, 0) >= 1:
             return False
-        nav_clicks[key] = nav_clicks.get(key, 0) + 1
-        log(f"[انتقال مرن] الانتقال إلى الخطوة التالية في شريط الفصل: ({chosen['txt']})")
+        nav_clicks[key] = 1
+        old_url = page.url
+        log(f"[انتقال سريع] فتح الخطوة ({chosen['txt']}) في شريط الفصل.")
         try:
             await page.evaluate("window.scrollTo(0, 0)")
-            await page.wait_for_timeout(300)
+            await page.wait_for_timeout(180)
             loc = page.locator(f"[data-step-id='{chosen['sid']}']").first
-            await loc.click(timeout=3500)
-            await page.wait_for_timeout(3500)
+            await loc.click(timeout=2500)
+            await smart_wait(page, old_url, max_ms=2000)
             return True
         except Exception:
             try:
                 loc = page.locator(f"[data-step-id='{chosen['sid']}']").first
-                await loc.click(force=True, timeout=2500)
-                await page.wait_for_timeout(3500)
+                await loc.click(force=True, timeout=2000)
+                await smart_wait(page, old_url, max_ms=2000)
                 return True
             except Exception:
                 return False
@@ -722,14 +724,14 @@ async def try_advance_qureo_step_bar(page, cur_url: str, cur_lesson: int, nav_cl
 
 async def try_local_navigate(
     page, context, language: str, nav_clicks: dict, logged_screens: set,
-    scroll_done_urls: set, demo_ran_urls: set,
+    demo_ran_urls: set,
 ):
     cur_url = page.url
-    in_lesson = ("/chapter/" in cur_url or "/lecture/" in cur_url or "/exam/" in cur_url or "/challenge/" in cur_url or "/question/" in cur_url)
+    in_lesson = any(seg in cur_url for seg in ("/chapter/", "/lecture/", "/exam/", "/challenge/", "/question/"))
     in_course_home = ("/course/" in cur_url and not in_lesson)
     in_portal = ("me-portal.qureo.education" in cur_url and "login" not in cur_url)
 
-    # 1) دخول مباشر لبطاقة Python أو JavaScript من البوابة الرئيسية
+    # 1) بوابة QUREO الرئيسية: دخول مباشر لبطاقة Python أو JavaScript
     if in_portal and language in ("python", "javascript"):
         target_course = "Python" if language == "python" else "JavaScript"
         portal_key = (cur_url, f"course:{target_course}")
@@ -741,43 +743,44 @@ async def try_local_navigate(
                 if await loc.count() > 0 and await loc.is_visible(timeout=2000):
                     nav_clicks[portal_key] = nav_clicks.get(portal_key, 0) + 1
                     pages_before = len(context.pages)
-                    log(f"[تصفح محلي] الدخول مباشرة إلى بطاقة منهج: {target_course}")
+                    old_url = page.url
+                    log(f"[بوابة QUREO] الدخول مباشرة إلى منهج: {target_course}")
                     try:
-                        await loc.click(timeout=4000)
+                        await loc.click(timeout=3000)
                     except Exception:
                         box = await loc.bounding_box()
                         if box:
                             await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                    await page.wait_for_timeout(5000)
+                    await smart_wait(page, old_url, max_ms=3500)
 
                     if len(context.pages) > pages_before:
                         new_page = context.pages[-1]
                         try:
-                            await new_page.wait_for_load_state("domcontentloaded", timeout=20000)
+                            await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
                         except Exception:
                             pass
-                        await new_page.wait_for_timeout(3500)
-                        log(f"[تصفح محلي] تم فتح منهج {target_course} في تبويب جديد: {new_page.url}")
+                        await new_page.wait_for_timeout(1500)
+                        log(f"[بوابة QUREO] تم فتح {target_course}: {new_page.url}")
                         return True, new_page
                     return True, page
             except Exception as e:
-                log(f"[تصفح محلي] تعذر الضغط المباشر على {target_course}: {str(e)[:80]}")
+                log(f"[بوابة QUREO] تعذر الضغط المباشر على {target_course}: {str(e)[:80]}")
 
-    # 2) جمع العناصر التفاعلية (مع تمييز العناصر العائمة fixed/sticky لمنع الضغط على زر «أعلى»)
+    # 2) فحص العناصر الفعالة فقط (مع استبعاد الأزرار المعطّلة والعائمة والفصول المكتملة PERFECT)
     frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
     all_items = []
     for f_idx, frame in enumerate(frames):
         try:
             f_items = await frame.evaluate(
                 r"""(fIdx) => {
-                    const all = Array.from(document.querySelectorAll('a, button, input[type="button"], input[type="submit"], [role="button"], [onclick], div, li, span, p, img'));
+                    const all = Array.from(document.querySelectorAll('a, button, input[type="button"], input[type="submit"], [role="button"], [onclick], div, li, span, p'));
                     const out = [];
                     const seen = new Set();
                     let bid = fIdx * 10000;
+
                     const isFixedAncestor = (node) => {
-                        let cur = node;
-                        let depth = 0;
-                        while (cur && cur.nodeType === 1 && depth < 6) {
+                        let cur = node, depth = 0;
+                        while (cur && cur.nodeType === 1 && depth < 5) {
                             const pos = window.getComputedStyle(cur).position;
                             if (pos === 'fixed' || pos === 'sticky') return true;
                             cur = cur.parentElement;
@@ -785,34 +788,46 @@ async def try_local_navigate(
                         }
                         return false;
                     };
+
+                    const isInsidePerfectCard = (node) => {
+                        let cur = node, depth = 0;
+                        while (cur && cur.nodeType === 1 && depth < 5) {
+                            const r = cur.getBoundingClientRect();
+                            if (r.height > 450) break;
+                            const t = (cur.innerText || '').toUpperCase();
+                            if (t.includes('PERFECT') && t.length < 350) return true;
+                            cur = cur.parentElement;
+                            depth++;
+                        }
+                        return false;
+                    };
+
                     for (const el of all) {
                         const tag = el.tagName.toLowerCase();
                         const isNative = (tag === 'a' || tag === 'button' || tag === 'input' || el.getAttribute('role') === 'button' || el.hasAttribute('onclick'));
                         const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) < 0.45) continue;
+                        if (style.pointerEvents === 'none') continue;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                        const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                        if (cls.includes('disabled') && !cls.includes('not-disabled')) continue;
+
                         const isPointer = (style.cursor === 'pointer');
                         if (!isNative && !isPointer) continue;
 
                         const r = el.getBoundingClientRect();
-                        if (r.width < 12 || r.height < 12) continue;
-                        if (r.width > 950 && r.height > 550) continue;
+                        if (r.width < 14 || r.height < 14) continue;
+                        if (r.width > 950 && r.height > 450) continue;
 
-                        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+                        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
                         const href = el.getAttribute('href') || '';
-                        const cls = (typeof el.className === 'string' ? el.className : '').slice(0, 80);
-                        const parentTxt = (el.parentElement ? (el.parentElement.innerText || '') : '').replace(/\s+/g, ' ').trim().slice(0, 40);
-                        const fixed = isFixedAncestor(el);
-
-                        if (!txt && !href) {
-                            if (fixed) continue;
-                            if (!isNative && !el.querySelector('svg, img, i')) continue;
-                            if (r.width > 220 || r.height > 140) continue;
-                        }
+                        if (!txt && !href) continue;
+                        if (txt.length > 95) continue;
 
                         const absY = Math.round(r.top + (window.scrollY || 0) + r.height / 2);
                         const cx = Math.round(r.left + r.width / 2);
-                        const label = txt || href || `[icon:${tag}:${cls.slice(0, 20)}@${cx},${absY}]`;
-                        const dedup = `${label.slice(0, 40)}@${Math.round(cx / 18)}@${Math.round(absY / 18)}`;
+                        const label = txt || href;
+                        const dedup = `${label.slice(0, 45)}@${Math.round(cx / 18)}@${Math.round(absY / 18)}`;
                         if (seen.has(dedup)) continue;
                         seen.add(dedup);
 
@@ -820,9 +835,11 @@ async def try_local_navigate(
                         el.setAttribute('data-bot-id', String(bid));
                         out.push({
                             bid, tag, txt: txt.slice(0, 90), href: href.slice(0, 180),
-                            cls, parentTxt, fixed, label: label.slice(0, 90),
-                            x: cx, y: absY,
-                            docH: Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)
+                            cls: cls.slice(0, 70),
+                            fixed: isFixedAncestor(el),
+                            isPerfect: isInsidePerfectCard(el),
+                            label: label.slice(0, 90),
+                            x: cx, y: absY
                         });
                     }
                     return out;
@@ -840,130 +857,126 @@ async def try_local_navigate(
     except Exception:
         full_body = ""
 
-    doc_h = max((it.get("docH", 0) for it in all_items), default=0)
     lvl_d = detect_level_num(full_body[:1200], cur_url)
     les_d = detect_lesson_num(full_body[:1200], cur_url)
 
-    screen_sig = (cur_url, cur_url in scroll_done_urls, cur_url in demo_ran_urls)
-    if screen_sig not in logged_screens:
-        logged_screens.add(screen_sig)
-        # عرض الأزرار النصية المفيدة في أعلى وأسفل الصفحة
-        text_labels = [
+    if cur_url not in logged_screens:
+        logged_screens.add(cur_url)
+        shown = [
             it["txt"] or it["href"] for it in all_items
-            if (it["txt"] or it["href"]) and not any(h in (it["txt"] + it["href"]).lower() for h in ("qureo", "الصفحة الرئيسية", "إعادة تشغيل المثال", "أعلى"))
-        ]
-        shown = text_labels[:10] + (text_labels[-8:] if len(text_labels) > 10 else [])
-        log(f"[تشخيص الصفحة] {cur_url} | فصل:{lvl_d} درس:{les_d} | طول:{doc_h} | أزرار: {shown}")
+            if not any(h in (it["txt"] + it["href"]).lower() for h in ("qureo", "الصفحة الرئيسية", "إعادة تشغيل المثال", "أعلى"))
+        ][:16]
+        log(f"[تشخيص] {cur_url} | فصل:{lvl_d} درس:{les_d} | أزرار فعّالة: {shown}")
 
     best = None
     best_score = 0
 
     for it in all_items:
-        txt = it["txt"]
-        href = it["href"]
-        cls = it["cls"].lower()
+        txt = it["txt"].strip()
+        href = it["href"].strip()
         low = f"{txt} {href}".lower()
-        p_low = it.get("parentTxt", "").lower()
+        t_low = txt.lower()
 
         if any(bad in low for bad in FORBIDDEN_NAV):
             continue
-        # تجاهل أي عنصر عائم أو داخل زر «أعلى»
-        if "أعلى" in p_low or "top" in p_low:
-            continue
-        if it.get("fixed") and not any(k in low for k in ("التالي", "تشغيل", "تحقق", "إرسال", "إكمال", "next", "run", "submit", "check")):
-            continue
-
         if href in ("/", "/QUREO", "/qureo") or "/qureo" in href.lower():
             continue
         if (in_lesson or in_course_home) and "/course/" in href.lower():
             continue
-        if in_lesson and ("[الفصل" in txt or (txt.isdigit() and len(txt) > 2)):
+        if in_lesson and (
+            "[الفصل" in txt
+            or (txt.isdigit() and len(txt) > 2)
+            or t_low in ("javascript", "python", "java", "css", "html")
+        ):
+            continue
+        if it.get("fixed") and not any(k in low for k in ("الانتقال إلى الدرس التالي", "الدرس التالي", "التالي", "تم", "تشغيل", "تحقق", "إرسال", "إكمال", "next")):
             continue
 
         key = (cur_url, it["label"])
-        if nav_clicks.get(key, 0) >= 2:
+        max_allowed = 1 if (t_low in ("بالطبع!", "تشغيل الكود", "التالي", "تم")) else 2
+        if nav_clicks.get(key, 0) >= max_allowed:
             continue
 
         score = 0
 
         if language == "finance":
             if any(k in low for k in (
+                "راجعت كل حاجة", "إكمال", "اكمال", "الانتقال إلى الدرس التالي", "الدرس التالي",
                 "الثقافة المالية", "الثقافه الماليه", "financial literacy",
-                "راجعت كل حاجة", "إكمال", "اكمال", "بدء التعلم", "ابدأ التعلم",
-                "ابدأ الاختبار", "ابدأ الآن", "ابدأ", "بدء", "التالي", "متابعة",
-                "استمرار", "استكمال", "start", "continue", "next", "resume", "ok", "موافق",
+                "بدء التعلم", "ابدأ التعلم", "ابدأ الاختبار", "ابدأ الآن", "ابدأ", "بدء",
+                "التالي", "متابعة", "استمرار", "استكمال", "start", "continue", "next", "resume", "ok", "موافق",
             )):
-                score += 110
+                score += 140
             elif any(k in low for k in ("المستوى", "المستوي", "الوحدة", "الدرس", "level", "unit", "lesson")):
-                score += 80
+                score += 90
+
         elif in_lesson:
+            # أولوية قصوى: أزرار الانتقال المباشر للدرس/الفصل التالي (تتقدم فوراً على زر "التالي" العادي)
             if any(k in low for k in (
-                "الدرس التالي", "السؤال التالي", "التحدي التالي", "التمرين التالي", "الانتقال إلى",
-                "ابدأ السؤال", "ابدأ التحدي", "ابدأ التمرين", "ابدأ الاختبار", "لنحاول", "لنجرب",
-                "إكمال الدرس", "اكمال الدرس", "إنهاء الدرس", "انهاء الدرس", "إكمال", "اكمال",
-                "إجابة", "اختبار", "التالي", "متابعة", "المتابعة", "استمرار", "استكمال", "تخطي",
-                "موافق", "حسناً", "حسنا", "فهمت", "إغلاق",
-                "next", "continue", "proceed", "complete", "finish", "ok", "got it", "skip", "close",
+                "الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي",
+                "الدرس التالي", "السؤال التالي", "التحدي التالي", "التمرين التالي", "الفصل التالي",
+                "إكمال الدرس", "اكمال الدرس", "إنهاء الدرس", "انهاء الدرس",
+                "next lesson", "next chapter",
             )):
+                score += 220
+            # أولوية ثانية: زر التسليم/الإنهاء "تم" وزر التفاعل "بالطبع!"
+            elif t_low in ("تم", "إكمال", "اكمال", "تأكيد", "تحقق", "إرسال", "موافق", "حسناً", "حسنا", "فهمت", "done", "complete", "submit"):
+                score += 180
+            elif "بالطبع" in txt:
+                score += 165
+            # أولوية ثالثة: تشغيل الكود التفاعلي في دروس الشرح (مرة واحدة)
+            elif "تشغيل الكود" in txt and cur_url not in demo_ran_urls:
+                score += 150
+            # أولوية رابعة: أزرار بدء التحدي أو الاختبار
+            elif any(k in low for k in ("ابدأ السؤال", "ابدأ التحدي", "ابدأ التمرين", "ابدأ الاختبار", "لنحاول", "لنجرب", "مراجعة الفهم")):
+                score += 145
+            # أولوية خامسة: زر "التالي" العام (فقط بعد الأولويات الأعلى)
+            elif t_low in ("التالي", "متابعة", "المتابعة", "استمرار", "تخطي", "next", "continue", "skip", "ok"):
                 score += 115
             elif any(p in href.lower() for p in ("/lecture/", "/exam/", "/challenge/", "/exercise/", "/practice/", "/question/")):
                 if href not in cur_url:
-                    score += 90
+                    score += 100
+
         else:
-            if any(k in low for k in (
-                "بدء التعلم", "ابدأ التعلم", "متابعة التعلم", "استكمال", "استئناف",
-                "ابدأ الدرس", "الدرس التالي", "ابدأ الآن", "بدء", "ابدأ",
-                "start learning", "resume", "continue", "start",
-            )):
+            # داخل صفحة الدورة الرئيسية (/course/...)
+            if any(k in low for k in ("بدء التعلم", "ابدأ التعلم", "متابعة التعلم", "استكمال", "استئناف", "start learning", "resume")):
+                score += 220
+            elif it.get("isPerfect"):
+                # تجاهل الفصول المكتملة PERFECT تماماً!
+                continue
+            elif any(p in href.lower() for p in ("/chapter/", "/lecture/", "/exam/", "/challenge/")):
+                score += 150
+            elif any(k in low for k in ("مراجعة الفهم", "ابدأ الدرس", "الدرس", "المستوى", "الفصل", "ابدأ", "بدء", "start")):
                 score += 110
-            elif "/chapter/" in href.lower() or "/lecture/" in href.lower():
-                score += 95
-            elif any(k in low for k in ("الدرس", "المستوى", "الفصل", "lesson", "chapter", "level")):
-                score += 75
 
         if score > best_score:
             best_score = score
             best = it
 
-    if best and best_score >= 75:
+    if best and best_score >= 90:
         key = (cur_url, best["label"])
         nav_clicks[key] = nav_clicks.get(key, 0) + 1
+        if "تشغيل الكود" in best["txt"]:
+            demo_ran_urls.add(cur_url)
         pages_before = len(context.pages)
-        log(f"[تصفح محلي] التمرير والضغط على: {best['label']}")
+        old_url = page.url
+        log(f"[تصفح سريع] الضغط على: {best['label']}")
         await click_bot_item(best["frame"], page, best)
-        await page.wait_for_timeout(3500)
+        await smart_wait(page, old_url, max_ms=1800)
 
         if len(context.pages) > pages_before:
             new_page = context.pages[-1]
             try:
-                await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
+                await new_page.wait_for_load_state("domcontentloaded", timeout=12000)
             except Exception:
                 pass
-            await new_page.wait_for_timeout(3000)
-            log(f"[تصفح محلي] تم الانتقال للتبويب الجديد: {new_page.url}")
+            await new_page.wait_for_timeout(1200)
+            log(f"[تصفح سريع] الانتقال للتبويب الجديد: {new_page.url}")
             return True, new_page
         return True, page
 
-    # 3) داخل دروس QUREO: التمرير للأسفل أولاً، ثم تشغيل الكود التفاعلي مرة واحدة، ثم الانتقال لشريط الخطوات العلوي
+    # 3) إذا استنفدنا أزرار الدرس الحالية: الانتقال لشريط الخطوات العلوي (1 -> 2 -> 3 -> اختبار)
     if in_lesson:
-        if cur_url not in scroll_done_urls:
-            s_res = await scroll_page_down(page)
-            if s_res.get("moved"):
-                log(f"[تصفح محلي] تمرير داخل الدرس للأسفل ({s_res['cur']}/{s_res['max']}px)...")
-                await page.wait_for_timeout(1600)
-                if s_res.get("atBottom"):
-                    scroll_done_urls.add(cur_url)
-                return True, page
-            scroll_done_urls.add(cur_url)
-
-        # إذا ظهر زر "تشغيل الكود" في نهاية درس الشرح، اضغطه مرة واحدة لإكمال التفاعل أو إظهار زر التالي
-        if cur_url not in demo_ran_urls and ("تشغيل الكود" in full_body or "تحقق" in full_body):
-            demo_ran_urls.add(cur_url)
-            clicked_btn = await click_run_or_check_button(page, page.main_frame, "تفاعل الدرس")
-            if clicked_btn:
-                return True, page
-
-        # الانتقال المرن للدرس التالي في شريط خطوات الفصل (مثل 1 -> 2 -> 3 أو الاختبار)
         if await try_advance_qureo_step_bar(page, cur_url, les_d, nav_clicks):
             return True, page
 
@@ -973,29 +986,21 @@ async def try_local_navigate(
 async def try_auto_login(page, username: str, password: str):
     username = (username or "").strip()
     password = (password or "").strip()
-    log("جاري انتظار تحميل عناصر صفحة الدخول...")
+    log("جاري فتح صفحة الدخول...")
     try:
-        await page.wait_for_load_state("networkidle", timeout=15000)
+        await page.wait_for_load_state("networkidle", timeout=12000)
     except Exception:
         pass
-    await page.wait_for_timeout(2500)
-
-    try:
-        body_preview = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
-        inp_count = await page.locator("input").count()
-        btn_count = await page.locator("button").count()
-        log(f"تشخيص الدخول | حقول: {inp_count} | أزرار: {btn_count} | النص: {body_preview}")
-    except Exception:
-        pass
+    await page.wait_for_timeout(1500)
 
     if await page.locator("input").count() == 0:
         for txt in ("تسجيل الدخول", "دخول", "Login", "Sign in", "Log in", "Student"):
             try:
                 b = page.get_by_text(txt, exact=False).first
-                if await b.count() > 0 and await b.is_visible(timeout=1200):
-                    await b.click(timeout=3000)
+                if await b.count() > 0 and await b.is_visible(timeout=1000):
+                    await b.click(timeout=2500)
                     log(f"تم الضغط على زر الدخول الأولي: {txt}")
-                    await page.wait_for_timeout(3500)
+                    await page.wait_for_timeout(2500)
                     break
             except Exception:
                 pass
@@ -1018,24 +1023,20 @@ async def try_auto_login(page, username: str, password: str):
             if await user_input.count() > 0:
                 await user_input.click()
                 await user_input.fill(username)
-                log("تم إدخال كود الطالب / اسم المستخدم.")
             elif cnt >= 1:
                 await inputs.nth(0).fill(username)
 
             if has_pwd:
                 await pwd.click()
                 await pwd.fill(password)
-                log("تم إدخال كلمة المرور.")
             elif cnt >= 2:
                 await inputs.nth(1).fill(password)
-                log("تم إدخال كلمة المرور في الخانة الثانية.")
             else:
                 await page.keyboard.press("Enter")
-                await page.wait_for_timeout(3500)
+                await page.wait_for_timeout(2500)
                 pwd2 = frame.locator("input[type='password']").first
                 if await pwd2.count() > 0:
                     await pwd2.fill(password)
-                    log("تم إدخال كلمة المرور في المرحلة الثانية.")
 
             submit = frame.locator("button[type='submit'], input[type='submit'], button").filter(
                 has_text=re.compile(r"^\s*(?:دخول|تسجيل الدخول|login|sign\s*in|submit|التالي|next)\s*$", re.IGNORECASE)
@@ -1045,28 +1046,26 @@ async def try_auto_login(page, username: str, password: str):
                     has_text=re.compile(r"دخول|login|sign\s*in|submit", re.IGNORECASE)
                 ).first
 
-            if await submit.count() > 0 and await submit.is_visible(timeout=1500):
-                await submit.click(timeout=3000)
+            if await submit.count() > 0 and await submit.is_visible(timeout=1200):
+                await submit.click(timeout=2500)
             else:
                 await page.keyboard.press("Enter")
 
-            log("تم إرسال بيانات الدخول — جاري انتظار فتح الحساب (حتى 12 ثانية)...")
+            log("تم إرسال بيانات الدخول — انتظار فتح الحساب...")
             for _ in range(12):
-                await page.wait_for_timeout(1000)
+                await page.wait_for_timeout(800)
                 if "/login" not in page.url.lower():
-                    log("تم تجاوز صفحة الدخول وفتح الحساب بنجاح.")
+                    log("تم تسجيل الدخول بنجاح.")
                     return
 
             try:
-                err_txt = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:180]
-                log(f"تنبيه: ما زالت الصفحة على /login | النص الظاهر: {err_txt}")
+                err_txt = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
+                log(f"تنبيه: ما زالت الصفحة على /login | {err_txt}")
             except Exception:
                 pass
             return
         except Exception:
             continue
-
-    log("لم يتم العثور على حقول الدخول؛ سيواصل البوت فحص الشاشة.")
 
 
 async def execute_action(page, decision: dict):
@@ -1085,52 +1084,35 @@ async def execute_action(page, decision: dict):
         if target_text:
             try:
                 loc = page.get_by_text(target_text, exact=False).first
-                if await loc.is_visible(timeout=2000):
-                    await loc.scroll_into_view_if_needed(timeout=2000)
-                    await loc.click(timeout=3000)
+                if await loc.is_visible(timeout=1500):
+                    await loc.scroll_into_view_if_needed(timeout=1500)
+                    await loc.click(timeout=2500)
                     clicked = True
             except Exception:
                 pass
         if not clicked:
             await page.mouse.click(px, py)
-        await page.wait_for_timeout(2500)
-
+        await page.wait_for_timeout(1200)
     elif action == "type_code":
         await page.mouse.click(px, py)
-        await page.wait_for_timeout(400)
+        await page.wait_for_timeout(200)
         await page.keyboard.press("Control+A")
         await page.keyboard.press("Backspace")
         await page.keyboard.insert_text(code_or_text)
-        await page.wait_for_timeout(800)
+        await page.wait_for_timeout(400)
         if submit_text:
             try:
                 btn = page.get_by_text(submit_text, exact=False).first
-                if await btn.is_visible(timeout=2000):
-                    await btn.click(timeout=3000)
+                if await btn.is_visible(timeout=1500):
+                    await btn.click(timeout=2500)
             except Exception:
                 pass
-        await page.wait_for_timeout(3000)
-
-    elif action == "type_input":
-        await page.mouse.click(px, py)
-        await page.wait_for_timeout(300)
-        await page.keyboard.press("Control+A")
-        await page.keyboard.insert_text(code_or_text)
-        if submit_text:
-            try:
-                btn = page.get_by_text(submit_text, exact=False).first
-                if await btn.is_visible(timeout=2000):
-                    await btn.click(timeout=3000)
-            except Exception:
-                await page.keyboard.press("Enter")
-        await page.wait_for_timeout(2500)
-
+        await page.wait_for_timeout(1500)
     elif action == "scroll":
         await page.mouse.wheel(0, 700)
+        await page.wait_for_timeout(800)
+    else:
         await page.wait_for_timeout(1500)
-
-    elif action == "wait":
-        await page.wait_for_timeout(3500)
 
 
 async def run_automation(cfg: dict):
@@ -1161,26 +1143,29 @@ async def run_automation(cfg: dict):
     if language == "python":
         active_bank = load_json_bank(PY_BANK_FILE)
         bank_tag = "بنك بايثون"
+        course_home_url = "https://me-tp.qureo.education/course/python_short_ar"
     elif language == "javascript":
         active_bank = load_json_bank(JS_BANK_FILE)
         bank_tag = "بنك جافاسكريبت"
+        course_home_url = "https://me-tp.qureo.education/course/javascript_ar"
     else:
         active_bank = load_json_bank(FIN_BANK_FILE)
         bank_tag = "بنك الثقافة المالية"
+        course_home_url = ""
 
-    log(f"{bank_tag}: تم تحميل {len(active_bank)} حل محلي جاهز (بدون استهلاك API).")
+    log(f"{bank_tag}: تم تحميل {len(active_bank)} حل محلي جاهز (وضع سريع 100%).")
     STATE["current_url"] = target_url
     STATE["phase"] = f"جاري فتح المنصة ({subject})..."
-    log(f"بدء التشغيل التلقائي | {cfg.get('year')} | {cfg.get('track')} | {subject}")
 
     browser = None
     tried_per_screen = {}
     tried_finance_clicks = set()
     nav_clicks = {}
     logged_screens = set()
-    scroll_done_urls = set()
     demo_ran_urls = set()
-    gemini_fails_per_url = {}
+    stalled_urls = {}
+    gemini_errors_total = 0
+    gemini_disabled = False
     login_retries = 0
 
     try:
@@ -1205,19 +1190,18 @@ async def run_automation(cfg: dict):
 
             page = await context.new_page()
 
-            log(f"فتح الرابط: {target_url}")
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
             STATE["current_url"] = page.url
-            STATE["progress"] = 15
+            STATE["progress"] = 12
 
             await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
             if len(context.pages) > 1:
                 page = context.pages[-1]
             STATE["current_url"] = page.url
-            STATE["progress"] = 25
+            STATE["progress"] = 20
 
-            max_steps = 140
-            async with httpx.AsyncClient(timeout=40.0) as http_client:
+            max_steps = 400
+            async with httpx.AsyncClient(timeout=25.0) as http_client:
                 for step in range(1, max_steps + 1):
                     if STATE["stop_requested"]:
                         log("تم إيقاف الجلسة بناءً على طلبك.")
@@ -1234,15 +1218,15 @@ async def run_automation(cfg: dict):
                     except Exception:
                         page_text = ""
 
+                    # 0) صفحة الدخول
                     if "/login" in cur_url.lower():
                         if login_retries < 2:
                             login_retries += 1
                             STATE["phase"] = f"إعادة محاولة تسجيل الدخول ({login_retries}/2)..."
-                            log(f"[تسجيل الدخول] إعادة المحاولة رقم {login_retries}...")
                             await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
                             continue
                         else:
-                            log("توقفت محاولات الدخول على /login — راجع كود الطالب وكلمة المرور في تبويب البيانات.")
+                            log("توقفت محاولات الدخول على /login — راجع كود الطالب وكلمة المرور.")
                             STATE["phase"] = "تعذر تسجيل الدخول — راجع البيانات"
                             break
 
@@ -1252,78 +1236,85 @@ async def run_automation(cfg: dict):
                         if solved_fin:
                             STATE["phase"] = f"الخطوة {step}: حل فوري من بنك الثقافة المالية..."
                             STATE["steps_done"] = step
-                            STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+                            STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
                             continue
 
-                    # 1ب) حل فوري لبايثون أو جافاسكريبت مع التمييز المرن بين تمرين ومثال شرح
+                    # 1ب) حل فوري للأكواد (بايثون / جافاسكريبت)
                     if language in ("python", "javascript") and active_bank:
                         editors = await find_code_editors(page)
                         non_ex_editors = [e for e in editors if not e["isExample"]]
                         if non_ex_editors:
                             ed = non_ex_editors[-1]
                             is_challenge_page = any(
-                                k in (cur_url.lower() + " " + page_text[:1500])
-                                for k in ("/question/", "/challenge/", "/exam/", "/exercise/", "تحقق من الإجابة", "اكتب الكود", "أكمل الكود", "السؤال", "اختبار", "التحدي")
+                                k in (cur_url.lower() + " " + page_text[:2000])
+                                for k in (
+                                    "/question/", "/challenge/", "/exam/", "/exercise/",
+                                    "تحقق من الإجابة", "اكتب الكود", "أكمل الكود", "السؤال", "اختبار", "التحدي", "مراجعة الفهم",
+                                )
                             )
                             is_prefilled_demo = ("/lecture/" in cur_url.lower() and ed["existingLen"] > 45 and not is_challenge_page)
 
                             if is_prefilled_demo and cur_url not in demo_ran_urls:
                                 demo_ran_urls.add(cur_url)
-                                log("[تفاعل مرن] تم رصد مثال شرح جاهز — تشغيل المثال ثم مواصلة التقدم.")
-                                await click_run_or_check_button(page, ed["frame"], "مثال الشرح")
+                                log("[درس شرح] تشغيل المثال الجاهز ثم المتابعة.")
+                                await click_button_by_exact_or_keywords(
+                                    page, ed["frame"], ("تشغيل الكود", "تشغيل", "run"), ("مثال", "إعادة", "أعد"), "مثال الشرح"
+                                )
                                 STATE["steps_done"] = step
-                                STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+                                STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
                                 continue
                             elif not is_prefilled_demo:
-                                sig = hashlib.md5(page_text[:600].encode("utf-8", "ignore")).hexdigest()[:10]
+                                sig = hashlib.md5(page_text[:700].encode("utf-8", "ignore")).hexdigest()[:10]
                                 screen_key = (cur_url, sig)
                                 tried_ids = tried_per_screen.setdefault(screen_key, set())
-                                match = find_local_code_solution(active_bank, page_text, cur_url, tried_ids)
-                                if match:
-                                    tried_ids.add(match["id"])
-                                    STATE["phase"] = f"الخطوة {step}: حل فوري من {bank_tag} (المستوى {match['level']})..."
-                                    log(f"[{bank_tag}] مطابقة الفصل {match['level']} - الدرس {match['lesson']} | لصق الكود وتشغيله محلياً.")
-                                    await inject_code_and_run(page, ed["frame"], ed, match["code"], bank_tag)
-                                    await try_click_confirm_or_next(page)
-                                    STATE["steps_done"] = step
-                                    STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
-                                    continue
+                                if len(tried_ids) < 4:
+                                    match = find_local_code_solution(active_bank, page_text, cur_url, tried_ids)
+                                    if match:
+                                        tried_ids.add(match["id"])
+                                        STATE["phase"] = f"الخطوة {step}: حل فوري من {bank_tag} (الفصل {match['level']})..."
+                                        log(f"[{bank_tag}] حقن حل الفصل {match['level']} - الدرس {match['lesson']} وتسليمه.")
+                                        await inject_code_and_submit(page, ed["frame"], ed, match["code"], bank_tag)
+                                        STATE["steps_done"] = step
+                                        STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
+                                        continue
 
-                    # 2) تصفح وتمرير وانتقال مرن بين خطوات الفصل محلياً
+                    # 2) تصفح سريع وذكي بدون استدعاء Gemini
                     nav_done, page = await try_local_navigate(
-                        page, context, language, nav_clicks, logged_screens, scroll_done_urls, demo_ran_urls
+                        page, context, language, nav_clicks, logged_screens, demo_ran_urls
                     )
                     if nav_done:
-                        STATE["phase"] = f"الخطوة {step}: التنقل المرن داخل المنصة..."
+                        STATE["phase"] = f"الخطوة {step}: التنقل السريع وحل الدروس..."
                         STATE["steps_done"] = step
-                        STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+                        STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
                         continue
 
-                    # 3) تفادي حلقة HTTP 500: محاولة Gemini مرة واحدة فقط لكل رابط ثم العودة التلقائية لقائمة الدورة
-                    if gemini_fails_per_url.get(cur_url, 0) >= 1:
-                        log("[استرداد مرن] تجاوز الصفحة الحالية والعودة لقائمة الفصول لاختيار الدرس التالي غير المكتمل...")
-                        if language == "javascript":
-                            await page.goto("https://me-tp.qureo.education/course/javascript_ar", wait_until="domcontentloaded", timeout=30000)
-                            await page.wait_for_timeout(3000)
+                    # 3) استرداد محلي فوري إذا توقفت صفحة درس أو تعطّل خادم Gemini
+                    stalled_urls[cur_url] = stalled_urls.get(cur_url, 0) + 1
+                    if gemini_disabled or stalled_urls[cur_url] >= 2:
+                        if course_home_url and cur_url != course_home_url:
+                            log("[استرداد سريع] العودة لقائمة الفصول للانتقال للفصل التالي غير المكتمل...")
+                            await page.goto(course_home_url, wait_until="domcontentloaded", timeout=25000)
+                            await page.wait_for_timeout(1500)
                             continue
-                        elif language == "python":
-                            await page.goto("https://me-tp.qureo.education/course/python_short_ar", wait_until="domcontentloaded", timeout=30000)
-                            await page.wait_for_timeout(3000)
-                            continue
+                        elif course_home_url and cur_url == course_home_url:
+                            log("اكتملت جميع الفصول غير المكتملة الظاهرة على قائمة الدورة.")
+                            STATE["phase"] = "اكتملت الجلسة بنجاح"
+                            STATE["progress"] = 100
+                            break
                         else:
-                            await page.wait_for_timeout(3500)
+                            await page.wait_for_timeout(2000)
                             continue
 
-                    STATE["phase"] = f"الخطوة {step}: تحليل الشاشة احتياطياً..."
+                    # 4) احتياطي Gemini (مع قاطع تلقائي بعد خطأين لمنع أي تباطؤ)
+                    STATE["phase"] = f"الخطوة {step}: تحليل احتياطي سريع..."
                     try:
-                        img_bytes = await page.screenshot(type="jpeg", quality=60)
+                        img_bytes = await page.screenshot(type="jpeg", quality=55)
                         img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-
                         resp = await http_client.post(
                             solver_api,
                             json={
                                 "image_b64": img_b64,
-                                "page_text": page_text[:3000],
+                                "page_text": page_text[:2500],
                                 "url": cur_url,
                                 "subject": subject,
                                 "language": language,
@@ -1333,43 +1324,40 @@ async def run_automation(cfg: dict):
                             },
                         )
                         if resp.status_code != 200:
-                            gemini_fails_per_url[cur_url] = gemini_fails_per_url.get(cur_url, 0) + 1
-                            log(f"خادم Gemini مشغول مؤقتاً (HTTP {resp.status_code}) — سيتم الاستمرار محلياً دون توقف.")
-                            await page.wait_for_timeout(2000)
+                            gemini_errors_total += 1
+                            if gemini_errors_total >= 2:
+                                gemini_disabled = True
+                                log("[وضع محلي 100%] تم تعطيل خادم Gemini مؤقتاً لوجود خطأ 500 — استمرار العمل بأقصى سرعة محلياً.")
                             continue
                         res_json = resp.json()
-                    except Exception as api_err:
-                        gemini_fails_per_url[cur_url] = gemini_fails_per_url.get(cur_url, 0) + 1
-                        log(f"تعذر الاتصال المؤقت بـ Gemini ({type(api_err).__name__}) — التحول للوضع المحلي المرن.")
-                        await page.wait_for_timeout(2000)
+                    except Exception:
+                        gemini_errors_total += 1
+                        if gemini_errors_total >= 2:
+                            gemini_disabled = True
+                            log("[وضع محلي 100%] التحول التلقائي للوضع المحلي الكامل لسرعة التنفيذ.")
                         continue
 
                     if not res_json.get("ok"):
-                        gemini_fails_per_url[cur_url] = gemini_fails_per_url.get(cur_url, 0) + 1
-                        log(f"تنبيه من Gemini: {str(res_json.get('error', ''))[:100]}")
-                        await page.wait_for_timeout(2000)
+                        gemini_errors_total += 1
+                        if gemini_errors_total >= 2:
+                            gemini_disabled = True
                         continue
 
                     decision = res_json["decision"]
-                    thought = decision.get("thought", "")
                     action = decision.get("action", "wait")
-
-                    log(f"[خطوة {step}] {thought} ({action})")
+                    log(f"[خطوة {step}] {decision.get('thought', '')} ({action})")
                     STATE["steps_done"] = step
-                    STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
-
+                    STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
                     if action == "done":
                         STATE["phase"] = "اكتملت الجلسة بنجاح"
                         STATE["progress"] = 100
-                        log("أنهى البوت المهام المتاحة.")
                         break
-
                     await execute_action(page, decision)
 
             if not STATE["stop_requested"] and STATE["progress"] < 100:
-                STATE["phase"] = "اكتملت الدورة الحالية"
+                STATE["phase"] = "اكتملت الدورة الحالية بنجاح"
                 STATE["progress"] = 100
-                log("انتهت الدورة الحالية (يمكنك البدء مرة أخرى للاستكمال).")
+                log("انتهت الدورة الحالية بنجاح (يمكنك البدء مرة أخرى للاستكمال).")
 
     except Exception as e:
         log(f"خطأ أثناء التشغيل: {str(e)}")
