@@ -41,8 +41,8 @@ DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 def log(msg: str):
     t = datetime.now().strftime("%H:%M:%S")
     STATE["logs"].append(f"[{t}] {msg}")
-    if len(STATE["logs"]) > 280:
-        STATE["logs"] = STATE["logs"][-280:]
+    if len(STATE["logs"]) > 300:
+        STATE["logs"] = STATE["logs"][-300:]
     print(f"[{t}] {msg}", flush=True)
 
 
@@ -109,18 +109,36 @@ def load_json_bank(filepath: str):
         return []
 
 
-async def smart_wait(page, old_url: str, max_ms: int = 1800, settle_ms: int = 700):
+async def smart_wait(page, old_url: str, max_ms: int = 2000, settle_ms: int = 800):
     elapsed = 0
     while elapsed < max_ms:
         await page.wait_for_timeout(200)
         elapsed += 200
         if page.url != old_url:
             try:
-                await page.wait_for_load_state("domcontentloaded", timeout=6000)
+                await page.wait_for_load_state("domcontentloaded", timeout=7000)
             except Exception:
                 pass
             await page.wait_for_timeout(settle_ms)
             return True
+    return False
+
+
+async def wait_for_qureo_spa(page, timeout_ms: int = 12000):
+    """ينتظر اكتمال تحميل محتوى React في منصة QUREO قبل فحص الصفحة."""
+    elapsed = 0
+    while elapsed < timeout_ms:
+        try:
+            txt = await page.inner_text("body")
+            if len(txt.strip()) > 60 and any(
+                k in txt for k in ("الفصل", "قائمة الفصول", "PERFECT", "ابدأ", "بدء التعلم", "الدرس", "مراجعة", "التالي")
+            ):
+                await page.wait_for_timeout(500)
+                return True
+        except Exception:
+            pass
+        await page.wait_for_timeout(400)
+        elapsed += 400
     return False
 
 
@@ -129,8 +147,8 @@ async def smart_wait(page, old_url: str, max_ms: int = 1800, settle_ms: int = 70
 def find_local_code_solution(bank: list, prompt_text: str, full_text: str, url: str, tried_ids: set):
     if not bank:
         return None
-    cur_lvl = detect_level_num(full_text[:1500], url)
-    cur_lesson = detect_lesson_num(full_text[:1500], url)
+    cur_lvl = detect_level_num(full_text[:1800], url)
+    cur_lesson = detect_lesson_num(full_text[:1800], url)
     focus_text = (prompt_text or full_text)[:4500]
     page_tokens = tokenize(focus_text)
     quoted_strings = set(re.findall(r'["\']([^"\']{2,45})["\']', focus_text))
@@ -143,6 +161,7 @@ def find_local_code_solution(bank: list, prompt_text: str, full_text: str, url: 
         )
     }
 
+    level_has_items = any(item.get("level") == cur_lvl for item in bank) if cur_lvl else False
     best_item = None
     best_score = -1
 
@@ -150,27 +169,30 @@ def find_local_code_solution(bank: list, prompt_text: str, full_text: str, url: 
         if item.get("id") in tried_ids:
             continue
         score = 0
-        if cur_lvl and item.get("level") == cur_lvl:
-            score += 60
-        elif cur_lvl and item.get("level") and item.get("level") != cur_lvl:
-            continue
+        if cur_lvl and level_has_items:
+            if item.get("level") == cur_lvl:
+                score += 65
+            else:
+                continue
+        elif cur_lvl and item.get("level") == cur_lvl:
+            score += 65
 
         if cur_lesson and item.get("lesson") == cur_lesson:
-            score += 32
+            score += 35
         if item.get("is_answer"):
-            score += 18
+            score += 20
 
         code_txt = item.get("code", "")
         for qs in quoted_strings:
             if qs in code_txt:
-                score += 28
+                score += 30
 
         id_hits = sum(1 for ident in en_identifiers if ident in code_txt)
-        score += min(id_hits * 12, 36)
+        score += min(id_hits * 14, 42)
 
         item_tokens = tokenize(item.get("title", ""))
         overlap = len(page_tokens & item_tokens)
-        score += min(overlap * 3, 25)
+        score += min(overlap * 4, 28)
 
         if score > best_score:
             best_score = score
@@ -196,17 +218,16 @@ def text_similarity(a: str, b: str) -> float:
     return (2.0 * inter) / (len(ta) + len(tb))
 
 
-# ===================== كاشف وحقن محررات الأكواد =====================
+# ===================== كاشف وحقن محررات الأكواد مع التحقق الفعلي =====================
 
 async def find_editable_code_editors(page):
-    """يكشف محررات التمارين القابلة للكتابة بدقة (بدون خلطها بمحررات الأمثلة)."""
     frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
     editors = []
     for f_idx, frame in enumerate(frames):
         try:
             found = await frame.evaluate(
                 r"""(fIdx) => {
-                    const sels = ['.monaco-editor', '.ace_editor', '.cm-editor', '.CodeMirror', 'textarea', '[contenteditable="true"]'];
+                    const sels = ['.ace_editor', '.monaco-editor', '.cm-editor', '.CodeMirror', 'textarea', '[contenteditable="true"]'];
                     const out = [];
                     const seenRect = new Set();
                     let eid = fIdx * 2000;
@@ -215,7 +236,7 @@ async def find_editable_code_editors(page):
                         for (let idx = 0; idx < nodes.length; idx++) {
                             const el = nodes[idx];
                             const r = el.getBoundingClientRect();
-                            if (r.width < 90 || r.height < 34) continue;
+                            if (r.width < 90 || r.height < 32) continue;
                             const st = window.getComputedStyle(el);
                             if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.4) continue;
 
@@ -223,7 +244,6 @@ async def find_editable_code_editors(page):
                             if (cls.includes('readonly') || cls.includes('read-only') || cls.includes('ace_read-only')) continue;
                             if (el.hasAttribute('readonly') || el.hasAttribute('disabled') || el.getAttribute('aria-readonly') === 'true') continue;
                             if (el.tagName.toLowerCase() === 'textarea' && (el.readOnly || el.disabled)) continue;
-                            // تجاهل textarea المخفية الداخلية داخل ace/monaco/cm لأننا نلتقط الحاوية الأصلية
                             if (el.tagName.toLowerCase() === 'textarea' && (cls.includes('ace_text-input') || cls.includes('inputarea'))) continue;
 
                             const absY = Math.round(r.top + (window.scrollY || 0));
@@ -231,20 +251,19 @@ async def find_editable_code_editors(page):
                             if (seenRect.has(rkey)) continue;
                             seenRect.add(rkey);
 
-                            // التحقق الدقيق إن كان المحرر مثال شرح فقط (فقط ضمن الحاوية المباشرة الصغيرة)
                             let isExample = false;
                             let nearPrompt = '';
                             let cur = el.parentElement;
-                            for (let d = 0; d < 4 && cur; d++) {
+                            for (let d = 0; d < 5 && cur; d++) {
                                 const pr = cur.getBoundingClientRect();
                                 const pt = (cur.innerText || '').replace(/\s+/g, ' ').trim();
-                                if (pt.length > 40 && pt.length < 1800) {
+                                if (pt.length > 35 && pt.length < 2200) {
                                     nearPrompt = pt;
                                 }
-                                if (pr.height < 650 && pt.length < 700) {
-                                    const hasExampleBtn = pt.includes('إعادة تشغيل المثال');
-                                    const hasSubmitBtn = /\bتم\b/.test(pt) || pt.includes('تحقق من الإجابة') || pt.includes('فحص الإجابة');
-                                    if (hasExampleBtn && !hasSubmitBtn) {
+                                if (pr.height < 680 && pt.length < 750) {
+                                    const hasEx = pt.includes('إعادة تشغيل المثال');
+                                    const hasSub = /\bتم\b/.test(pt) || pt.includes('أعد المحاولة') || pt.includes('تحقق من الإجابة');
+                                    if (hasEx && !hasSub) {
                                         isExample = true;
                                         break;
                                     }
@@ -255,12 +274,7 @@ async def find_editable_code_editors(page):
 
                             eid++;
                             el.setAttribute('data-ed-id', String(eid));
-                            const existing = (el.value || el.innerText || '').replace(/\s+/g, ' ').trim();
-                            out.push({
-                                eid, sel, idx, absY,
-                                existingLen: existing.length,
-                                nearPrompt: nearPrompt.slice(0, 1400)
-                            });
+                            out.push({ eid, sel, idx, absY, nearPrompt: nearPrompt.slice(0, 1600) });
                         }
                     }
                     return out;
@@ -276,8 +290,30 @@ async def find_editable_code_editors(page):
     return editors
 
 
+async def read_editor_length(frame, eid: int) -> int:
+    try:
+        return await frame.evaluate(
+            """(eid) => {
+                const el = document.querySelector(`[data-ed-id="${eid}"]`);
+                if (!el) return 0;
+                if (el.env && el.env.editor && typeof el.env.editor.getValue === 'function') {
+                    return el.env.editor.getValue().trim().length;
+                }
+                if (el.CodeMirror && typeof el.CodeMirror.getValue === 'function') {
+                    return el.CodeMirror.getValue().trim().length;
+                }
+                if (el.tagName && el.tagName.toLowerCase() === 'textarea') {
+                    return (el.value || '').trim().length;
+                }
+                return (el.innerText || '').trim().length;
+            }""",
+            str(eid),
+        )
+    except Exception:
+        return 0
+
+
 async def click_nearest_action_button(page, frame, keywords: tuple, skip_keywords: tuple, ref_y: int = -1, tag_label: str = "تحكم") -> str:
-    """يضغط على أقرب زر فعّال (أو الأسفل في الصفحة) مطابق للكلمات المطلوبة."""
     target_frames = [frame, page.main_frame] if (frame and frame != page.main_frame) else [page.main_frame]
     candidates = []
     for f_idx, tf in enumerate(target_frames):
@@ -347,31 +383,34 @@ async def click_nearest_action_button(page, frame, keywords: tuple, skip_keyword
                 except Exception:
                     continue
             log(f"[{tag_label}] الضغط على ({chosen['txt']}).")
-            await smart_wait(page, old_url, max_ms=1500)
+            await smart_wait(page, old_url, max_ms=1600)
             return chosen["txt"]
     return ""
 
 
 async def inject_code_and_submit(page, ed: dict, code: str, tag_label: str):
     frame = ed["frame"]
-    loc = frame.locator(f"[data-ed-id='{ed['eid']}']").first
+    eid = ed["eid"]
+    loc = frame.locator(f"[data-ed-id='{eid}']").first
     try:
         await loc.scroll_into_view_if_needed(timeout=2500)
+        await page.wait_for_timeout(150)
     except Exception:
         pass
 
-    pasted = False
+    # 1) حقن مباشر عبر API المحرر (يعمل حتى مع حزم Webpack/React بدون متغيرات عالمية)
+    injected = False
     try:
-        pasted = await frame.evaluate(
+        injected = await frame.evaluate(
             """({eid, code}) => {
                 const el = document.querySelector(`[data-ed-id="${eid}"]`);
                 if (!el) return false;
-                if (window.ace && typeof window.ace.edit === 'function' && (el.classList.contains('ace_editor') || el.env)) {
-                    try {
-                        const aed = el.env && el.env.editor ? el.env.editor : window.ace.edit(el);
-                        aed.setValue(code, 1);
-                        return true;
-                    } catch (e) {}
+                if (el.env && el.env.editor && typeof el.env.editor.setValue === 'function') {
+                    el.env.editor.setValue(code, 1);
+                    return true;
+                }
+                if (window.ace && typeof window.ace.edit === 'function' && el.classList.contains('ace_editor')) {
+                    try { window.ace.edit(el).setValue(code, 1); return true; } catch (e) {}
                 }
                 if (el.CodeMirror && typeof el.CodeMirror.setValue === 'function') {
                     el.CodeMirror.setValue(code);
@@ -393,33 +432,45 @@ async def inject_code_and_submit(page, ed: dict, code: str, tag_label: str):
                 }
                 return false;
             }""",
-            {"eid": str(ed["eid"]), "code": code},
+            {"eid": str(eid), "code": code},
         )
     except Exception:
-        pasted = False
+        injected = False
 
-    if not pasted:
+    # 2) احتياطي مضمون بالتركيز واللصق + التحقق من أن النص كُتب فعلاً
+    if not injected or await read_editor_length(frame, eid) == 0:
         try:
-            await loc.click(timeout=2500)
+            # النقر على سطح الكتابة الفعلي داخل المحرر
+            surface = loc.locator(".ace_content, .view-lines, .cm-content").first
+            if await surface.count() > 0 and await surface.is_visible(timeout=800):
+                await surface.click(timeout=2500)
+            else:
+                await loc.click(timeout=2500)
             await page.wait_for_timeout(180)
             await page.keyboard.press("Control+A")
             await page.keyboard.press("Backspace")
             await page.wait_for_timeout(120)
+
             try:
                 await page.evaluate("async (text) => { await navigator.clipboard.writeText(text); }", code)
                 await page.keyboard.press("Control+V")
+                await page.wait_for_timeout(250)
             except Exception:
+                pass
+
+            if await read_editor_length(frame, eid) == 0:
                 await page.keyboard.insert_text(code)
-            await page.wait_for_timeout(250)
+                await page.wait_for_timeout(250)
         except Exception:
             pass
+
+    final_len = await read_editor_length(frame, eid)
+    log(f"[{tag_label}] تم كتابة الكود في المحرر ({final_len} حرفاً) — جاري التشغيل والتسليم.")
 
     skip_kw = ("مثال", "إعادة", "أعد", "reset", "example", "تلميح", "hint", "أعلى", "قائمة الفصول")
     ref_y = ed["absY"] + 180
 
-    # 1) تشغيل الكود
     await click_nearest_action_button(page, frame, ("تشغيل الكود", "تشغيل", "run code", "run"), skip_kw, ref_y, tag_label)
-    # 2) تسليم/فحص الإجابة
     await click_nearest_action_button(
         page, frame,
         ("تم", "التحقق من الإجابة", "تحقق من الإجابة", "فحص الإجابة", "إرسال الإجابة", "تأكيد الإجابة", "تحقق", "إرسال", "تأكيد", "submit", "check"),
@@ -427,281 +478,307 @@ async def inject_code_and_submit(page, ed: dict, code: str, tag_label: str):
     )
 
 
-# ===================== 1) التصفح الذكي لصفحة الدورة (تخطي الفصول المكتملة) =====================
+# ===================== مسح وتصفح صفحة الدورة (React SPA) وتخطي كل ما هو مكتمل =====================
 
-async def navigate_qureo_course_page(page, completed_chapters: set) -> bool:
-    """يمسح جميع الفصول في صفحة الدورة، يتجاهل كل فصل مكتمل (PERFECT/CLEAR)، ويفتح أول فصل غير مكتمل."""
-    # تمرير سريع لأسفل ثم لأعلى لضمان تحميل كل البطاقات الكسولة (Lazy-loaded)
-    try:
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(500)
-        await page.evaluate("window.scrollTo(0, 0)")
-        await page.wait_for_timeout(400)
-    except Exception:
-        pass
-
-    try:
-        chapters = await page.evaluate(r"""() => {
-            const out = [];
-            const seen = new Set();
-            let cid = 1000;
-
-            const isDoneCard = (node) => {
+async def scan_qureo_course_dom(page, max_ch: int):
+    return await page.evaluate(
+        r"""(maxCh) => {
+            const isDoneNode = (node) => {
+                if (!node) return false;
                 const t = (node.innerText || '').toUpperCase();
-                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
                 if (t.includes('PERFECT') || t.includes('CLEAR') || t.includes('100%') || t.includes('مكتمل')) return true;
+                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
                 if (cls.includes('perfect') || cls.includes('cleared') || cls.includes('completed')) return true;
+                if (node.querySelector('[class*="perfect" i], [class*="clear" i], [class*="complete" i], img[alt*="perfect" i], img[alt*="clear" i]')) return true;
                 return false;
             };
 
-            const isLockedCard = (node) => {
+            const isDisabledNode = (node) => {
+                if (!node) return true;
                 const st = window.getComputedStyle(node);
-                if (parseFloat(st.opacity) < 0.45 || st.pointerEvents === 'none') return true;
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.42) return true;
+                if (st.pointerEvents === 'none') return true;
                 if (node.disabled || node.getAttribute('aria-disabled') === 'true') return true;
                 const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
-                if (cls.includes('lock') || cls.includes('disabled')) return true;
+                if (cls.includes('lock') || (cls.includes('disabled') && !cls.includes('not-disabled'))) return true;
                 return false;
             };
 
-            // 1) البحث أولاً عن روابط الفصول المباشرة <a href="/chapter/...">
-            const links = Array.from(document.querySelectorAll('a[href*="/chapter/"]'));
-            for (const a of links) {
+            const chaptersByNum = new Map();
+            let cid = 1000;
+
+            const addChapter = (num, clickEl, rowEl, href) => {
+                if (num < 1 || num > maxCh) return;
+                const txt = (rowEl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 95);
+                const done = isDoneNode(rowEl) || isDoneNode(clickEl);
+                const locked = isDisabledNode(clickEl) && isDisabledNode(rowEl);
+                const prev = chaptersByNum.get(num);
+                if (!prev || (href && !prev.href) || (done && !prev.done)) {
+                    cid++;
+                    clickEl.setAttribute('data-ch-id', String(cid));
+                    rowEl.setAttribute('data-ch-row', String(num));
+                    chaptersByNum.set(num, { cid, num, href: href || '', txt, done, locked });
+                }
+            };
+
+            // 1) روابط الفصول المباشرة إن وجدت
+            for (const a of Array.from(document.querySelectorAll('a[href*="/chapter/"]'))) {
                 const href = a.getAttribute('href') || '';
                 const m = href.match(/chapter\/\d{3,4}(\d{2})/);
-                const txt = (a.innerText || '').replace(/\s+/g, ' ').trim();
-                const mTxt = txt.match(/^(\d{1,2})\b/);
-                const num = m ? parseInt(m[1], 10) : (mTxt ? parseInt(mTxt[1], 10) : 0);
-                if (!href || seen.has(href)) continue;
-                seen.add(href);
-
-                let card = a;
-                let cur = a;
+                if (!m) continue;
+                const num = parseInt(m[1], 10);
+                let row = a, cur = a;
                 for (let d = 0; d < 4 && cur; d++) {
                     const r = cur.getBoundingClientRect();
-                    if (r.height > 40 && r.height < 260 && (cur.innerText || '').length < 350) {
-                        card = cur;
+                    if (r.height >= 24 && r.height <= 190 && (cur.innerText || '').length <= 220) row = cur;
+                    cur = cur.parentElement;
+                }
+                addChapter(num, a, row, href);
+            }
+
+            // 2) عناصر React في "قائمة الفصول" (الالتقاط من أرقام الفصول 1..54)
+            const allNodes = Array.from(document.querySelectorAll('li, div, button, a, span, p'));
+            for (const el of allNodes) {
+                if (el.children.length > 0) continue;
+                const t = (el.textContent || '').trim();
+                if (!/^\d{1,2}$/.test(t)) continue;
+                const num = parseInt(t, 10);
+                if (num < 1 || num > maxCh) continue;
+
+                const st0 = window.getComputedStyle(el);
+                if (st0.display === 'none' || st0.visibility === 'hidden') continue;
+
+                // الصعود للسطر الأب الخاص بالفصل
+                let row = null;
+                let clickEl = null;
+                let cur = el.parentElement;
+                for (let d = 0; d < 4 && cur; d++) {
+                    const r = cur.getBoundingClientRect();
+                    const rt = (cur.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (r.width >= 70 && r.height >= 24 && r.height <= 165 && rt.length >= 3 && rt.length <= 210) {
+                        // تأكد أن هذا السطر يخص فصلاً واحداً فقط وليس القائمة كلها
+                        const numsInside = (rt.match(/\b\d{1,2}\b/g) || []).length;
+                        if (numsInside <= 3) {
+                            row = cur;
+                            const st = window.getComputedStyle(cur);
+                            if (cur.tagName === 'A' || cur.tagName === 'BUTTON' || cur.tagName === 'LI' || st.cursor === 'pointer') {
+                                clickEl = cur;
+                            }
+                        }
                     }
                     cur = cur.parentElement;
                 }
-                cid++;
-                a.setAttribute('data-ch-id', String(cid));
-                out.push({
-                    cid, num, href, txt: txt.slice(0, 80),
-                    done: isDoneCard(a) || isDoneCard(card),
-                    locked: isLockedCard(a) || isLockedCard(card)
-                });
-            }
-
-            // 2) إذا كانت البطاقات بدون <a href> (عناصر div/li تفاعلية مرقمة 1..54)
-            if (out.length === 0) {
-                const els = Array.from(document.querySelectorAll('li, div, button, [role="button"]'));
-                for (const el of els) {
-                    const st = window.getComputedStyle(el);
-                    if (st.display === 'none' || st.visibility === 'hidden') continue;
-                    const r = el.getBoundingClientRect();
-                    if (r.width < 120 || r.height < 30 || r.height > 240) continue;
-                    const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (txt.length < 3 || txt.length > 180) continue;
-                    const m = txt.match(/^(?:الفصل\s*)?(\d{1,2})\s+([^\d].+)/);
-                    if (!m) continue;
-                    const num = parseInt(m[1], 10);
-                    if (num < 1 || num > 60 || seen.has(`num:${num}`)) continue;
-                    if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && !el.querySelector('a, button')) continue;
-                    seen.add(`num:${num}`);
-                    cid++;
-                    el.setAttribute('data-ch-id', String(cid));
-                    out.push({
-                        cid, num, href: '', txt: txt.slice(0, 80),
-                        done: isDoneCard(el),
-                        locked: isLockedCard(el)
-                    });
+                if (row) {
+                    const txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
+                    // استبعاد شريط الدروس الداخلية أو الهيدر الذي يحتوي على "[الفصل"
+                    if (txt.includes('الصفحة الرئيسية') || txt.includes('تسجيل الخروج')) continue;
+                    // التحقق أنه يبدو كفصل (إما داخل قائمة الفصول أو بجانبه عنوان عربي/إنجليزي)
+                    if (txt.length >= 4 || (clickEl && clickEl.closest('aside, nav, ul, ol'))) {
+                        addChapter(num, clickEl || row, row, (clickEl && clickEl.getAttribute && clickEl.getAttribute('href')) || '');
+                    }
                 }
             }
-            return out;
-        }""")
-    except Exception:
-        chapters = []
 
-    if not chapters:
-        return False
+            // 3) استخراج رقم الفصل المعروض حالياً في اللوحة الرئيسية [الفصل XX]
+            const bodyText = (document.body.innerText || '').replace(/\s+/g, ' ').trim();
+            const mCur = bodyText.match(/\[?\s*الفصل\s*(\d{1,2})\s*\]?/);
+            const panelChapter = mCur ? parseInt(mCur[1], 10) : 0;
 
-    done_nums = []
-    unsolved = []
-    for ch in chapters:
-        key_id = ch["href"] or f"ch:{ch['num']}"
-        if ch["done"] or ch["num"] in completed_chapters or key_id in completed_chapters:
-            done_nums.append(ch["num"])
-            continue
-        if ch["locked"]:
-            continue
-        unsolved.append(ch)
-
-    unsolved.sort(key=lambda x: x["num"] if x["num"] > 0 else 999)
-    log(f"[قائمة الفصول] مكتمل (تم تخطيه): {len(done_nums)} | غير مكتمل: {[x['num'] for x in unsolved[:10]]}")
-
-    if not unsolved:
-        return False
-
-    chosen = unsolved[0]
-    old_url = page.url
-    log(f"[تخطي المكتمل] فتح أول فصل غير محلول: الفصل {chosen['num']} ({chosen['txt'][:45]})")
-
-    if chosen["href"]:
-        full_href = urljoin(old_url, chosen["href"])
-        await page.goto(full_href, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(1200)
-        return True
-
-    loc = page.locator(f"[data-ch-id='{chosen['cid']}']").first
-    try:
-        await loc.scroll_into_view_if_needed(timeout=2500)
-        await loc.click(timeout=3000)
-        await smart_wait(page, old_url, max_ms=2500)
-        return True
-    except Exception:
-        try:
-            await loc.click(force=True, timeout=2000)
-            await smart_wait(page, old_url, max_ms=2500)
-            return True
-        except Exception:
-            return False
-
-
-# ===================== 2) التصفح الذكي لصفحة الفصل (تخطي الدروس المكتملة) =====================
-
-async def navigate_qureo_chapter_page(page, course_home_url: str, completed_chapters: set, finished_lessons: set) -> bool:
-    """يفحص الدروس داخل الفصل (/chapter/XXXXX)، يتجاهل كل درس مكتمل (PERFECT/CLEAR)، ويفتح أول درس غير محلول."""
-    cur_url = page.url
-    try:
-        body_txt = await page.inner_text("body")
-    except Exception:
-        body_txt = ""
-    cur_lvl = detect_level_num(body_txt[:1000], cur_url)
-
-    try:
-        lessons = await page.evaluate(r"""() => {
-            const out = [];
-            const seen = new Set();
+            // 4) مسح الدروس الظاهرة حالياً في اللوحة الرئيسية (خارج صفوف قائمة الفصول)
+            const lessons = [];
+            const seenLes = new Set();
             let lid = 3000;
+            const badLesRe = /(\/course\/|\/qureo|الصفحة الرئيسية|قائمة الفصول|تسجيل الخروج|logout|خروج|أعلى|رجوع|javascript|python|تغيير اللغة)/i;
 
-            const isDoneEl = (node) => {
-                const t = (node.innerText || '').toUpperCase();
-                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
-                if (t.includes('PERFECT') || t.includes('CLEAR') || t.includes('100%') || t.includes('مكتمل')) return true;
-                if (cls.includes('perfect') || cls.includes('cleared') || cls.includes('completed')) return true;
-                return false;
-            };
-
-            const sels = 'a[href*="/lecture/"], a[href*="/exam/"], a[href*="/review/"], a[href*="/question/"], a[href*="/challenge/"], button, [role="button"], li, div';
-            const els = Array.from(document.querySelectorAll(sels));
-            for (const el of els) {
+            for (const el of Array.from(document.querySelectorAll('a, button, [role="button"], li, div'))) {
+                if (el.closest('[data-ch-row]')) continue;
                 const tag = el.tagName.toLowerCase();
-                const href = el.getAttribute('href') || '';
                 const st = window.getComputedStyle(el);
                 if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.45) continue;
+                const isAct = (tag === 'a' || tag === 'button' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
+                if (!isAct) continue;
+
                 const r = el.getBoundingClientRect();
-                if (r.width < 40 || r.height < 22 || r.height > 200) continue;
-
-                const isLessonHref = /\/(lecture|exam|review|question|challenge)\//.test(href);
+                if (r.width < 60 || r.height < 22 || r.height > 150 || r.width > 900) continue;
                 const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                if (!txt && !isLessonHref) continue;
-                if (txt.length > 140) continue;
+                const href = el.getAttribute('href') || '';
+                if (!txt || txt.length < 3 || txt.length > 130) continue;
+                if (badLesRe.test(txt) || badLesRe.test(href)) continue;
+                if (/^\[?الفصل\s*\d/.test(txt) || /^\d{6,}$/.test(txt)) continue;
 
-                const low = (txt + ' ' + href).toLowerCase();
-                if (/(\/course\/|\/qureo|الصفحة الرئيسية|قائمة الفصول|تسجيل الخروج|logout|خروج|أعلى|رجوع)/.test(low)) continue;
-
-                const isClickable = (tag === 'a' || tag === 'button' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
-                if (!isLessonHref && !isClickable) continue;
-
-                // إذا لم يكن رابط درس صريح، نقبله فقط لو يبدو كصف درس (رقم أو مراجعة أو اختبار أو ابدأ)
-                const looksLikeLesson = isLessonHref || /^(\d{1,2})\s+/.test(txt) || /(مراجعة الفهم|اختبار|تحدي|الدرس|ابدأ)/.test(txt);
-                if (!looksLikeLesson) continue;
-
-                let row = el;
-                let cur = el;
+                let row = el, cur = el;
                 for (let d = 0; d < 3 && cur; d++) {
                     const pr = cur.getBoundingClientRect();
-                    if (pr.height > 24 && pr.height < 180 && (cur.innerText || '').length < 220) {
+                    if (pr.height >= 24 && pr.height <= 165 && (cur.innerText || '').length <= 210 && !cur.closest('[data-ch-row]')) {
                         row = cur;
                     }
                     cur = cur.parentElement;
                 }
 
-                const key = href || `${txt.slice(0, 40)}@${Math.round((r.top + window.scrollY) / 25)}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
+                const key = href || `${txt.slice(0, 45)}@${Math.round((r.top + window.scrollY) / 22)}`;
+                if (seenLes.has(key)) continue;
+                seenLes.add(key);
 
-                const mNum = txt.match(/^(\d{1,2})\b/);
-                const num = mNum ? parseInt(mNum[1], 10) : 99;
-                const isReview = /(مراجعة الفهم|اختبار|تحدي|exam|review)/.test(low);
-
+                const isReview = /(مراجعة الفهم|اختبار|تحدي|exam|review)/i.test(txt + ' ' + href);
                 lid++;
                 el.setAttribute('data-les-id', String(lid));
-                out.push({
-                    lid, num, href, txt: txt.slice(0, 85),
+                lessons.push({
+                    lid,
+                    txt: txt.slice(0, 85),
+                    href,
                     isReview,
-                    done: isDoneEl(el) || isDoneEl(row),
+                    done: isDoneNode(el) || isDoneNode(row),
                     absY: Math.round(r.top + (window.scrollY || 0))
                 });
             }
-            return out;
-        }""")
+
+            return {
+                chapters: Array.from(chaptersByNum.values()).sort((a, b) => a.num - b.num),
+                lessons,
+                panelChapter,
+                bodyPreview: bodyText.slice(0, 220)
+            };
+        }""",
+        max_ch,
+    )
+
+
+async def navigate_qureo_course_page(
+    page, language: str, completed_chapters: set, finished_lessons: set,
+    chapter_panel_clicks: dict,
+) -> str:
+    """يرجع: 'MOVED' عند الانتقال، 'ALL_DONE' فقط إذا تأكد اكتمال كل الفصول، أو 'RETRY'."""
+    await wait_for_qureo_spa(page, timeout_ms=12000)
+
+    max_ch = 54 if language == "javascript" else 25
+    ch_base = 90000 if language == "javascript" else 511000
+
+    # تمرير سريع لأسفل ثم أعلى لظهور كل عناصر قائمة الفصول
+    try:
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(450)
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(450)
     except Exception:
-        lessons = []
+        pass
 
-    done_cnt = 0
-    unsolved = []
-    for ls in lessons:
-        lkey = ls["href"] or f"{cur_url}::{ls['txt']}"
-        if ls["done"] or lkey in finished_lessons:
-            done_cnt += 1
+    scan = await scan_qureo_course_dom(page, max_ch)
+    chapters = scan.get("chapters") or []
+    lessons = scan.get("lessons") or []
+    panel_ch = scan.get("panelChapter") or 0
+
+    if not chapters:
+        log(f"[تشخيص الدورة] لم تُرصد قائمة الفصول بعد | نص: {scan.get('bodyPreview', '')[:140]}")
+        # محاولة الضغط على "بدء التعلم" أو "قائمة الفصول" لفتح الفصول
+        clicked = await click_nearest_action_button(
+            page, page.main_frame,
+            ("بدء التعلم", "ابدأ التعلم", "متابعة التعلم", "قائمة الفصول"),
+            ("خروج", "رجوع"), -1, "فتح الدورة",
+        )
+        if clicked:
+            return "MOVED"
+        return "RETRY"
+
+    done_nums = []
+    unsolved_chs = []
+    for ch in chapters:
+        if ch["done"] or ch["num"] in completed_chapters:
+            done_nums.append(ch["num"])
             continue
-        # تجاهل زر "ابدأ" العام إن وجدت دروس حقيقية غير مكتملة
-        if ls["txt"].strip() == "ابدأ" and any(x["txt"].strip() != "ابدأ" for x in lessons):
+        if ch["locked"]:
             continue
-        unsolved.append(ls)
+        unsolved_chs.append(ch)
 
-    # ترتيب الدروس العادية أولاً قبل "مراجعة الفهم"
-    unsolved.sort(key=lambda x: (1 if x["isReview"] else 0, x["num"], x["absY"]))
-    log(f"[الفصل {cur_lvl or '?'}] دروس مكتملة (تخطي): {done_cnt} | غير مكتملة: {[x['txt'][:28] for x in unsolved[:6]]}")
+    log(f"[قائمة الفصول] إجمالي:{len(chapters)} | مكتمل (تخطي):{len(done_nums)} | أول غير مكتمل:{[c['num'] for c in unsolved_chs[:8]]}")
 
-    if not unsolved:
-        if cur_lvl:
-            completed_chapters.add(cur_lvl)
-        completed_chapters.add(cur_url)
-        log(f"[الفصل {cur_lvl or '?'}] كل الدروس مكتملة — الانتقال للفصل التالي غير المحلول.")
-        if course_home_url:
-            await page.goto(course_home_url, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(1200)
-            return True
-        return False
+    if len(done_nums) > 0 and not unsolved_chs:
+        return "ALL_DONE"
+    if not unsolved_chs:
+        return "RETRY"
 
-    chosen = unsolved[0]
+    target_ch = unsolved_chs[0]
+    t_num = target_ch["num"]
+
+    # الحالة 1: الفصل غير المكتمل معروض بالفعل في اللوحة الحالية -> افتح أول درس غير مكتمل منه!
+    if panel_ch == t_num or chapter_panel_clicks.get(t_num, 0) >= 1:
+        unsolved_les = []
+        done_les = 0
+        for ls in lessons:
+            lkey = ls["href"] or f"ch{t_num}::{ls['txt']}"
+            if ls["done"] or lkey in finished_lessons:
+                done_les += 1
+                continue
+            if ls["txt"].strip() == "ابدأ" and any(x["txt"].strip() != "ابدأ" for x in lessons):
+                continue
+            unsolved_les.append(ls)
+
+        unsolved_les.sort(key=lambda x: (1 if x["isReview"] else 0, x["absY"]))
+        log(f"[الفصل {t_num}] دروس مكتملة:{done_les} | غير مكتملة:{[x['txt'][:30] for x in unsolved_les[:5]]}")
+
+        if unsolved_les:
+            chosen_les = unsolved_les[0]
+            old_url = page.url
+            log(f"[تخطي المكتمل] فتح أول درس غير محلول في الفصل {t_num}: {chosen_les['txt'][:55]}")
+            if chosen_les["href"]:
+                await page.goto(urljoin(old_url, chosen_les["href"]), wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(1200)
+                return "MOVED"
+            loc = page.locator(f"[data-les-id='{chosen_les['lid']}']").first
+            try:
+                await loc.scroll_into_view_if_needed(timeout=2000)
+                await loc.click(timeout=3000)
+            except Exception:
+                try:
+                    await loc.click(force=True, timeout=2000)
+                except Exception:
+                    pass
+            moved = await smart_wait(page, old_url, max_ms=2800)
+            if moved:
+                return "MOVED"
+            # إذا لم يفتح الرابط بعد النقر: افتح رابط الدرس الأول المباشر للفصل
+            direct_url = f"https://me-tp.qureo.education/chapter/{ch_base + t_num}/lecture/{ch_base + t_num}010"
+            log(f"[فتح مباشر] الانتقال مباشرة إلى الدرس الأول للفصل {t_num}: {direct_url}")
+            await page.goto(direct_url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(1400)
+            return "MOVED"
+
+        elif done_les > 0:
+            completed_chapters.add(t_num)
+            log(f"[الفصل {t_num}] جميع دروسه مكتملة — التخطي للفصل التالي.")
+            return "MOVED"
+
+    # الحالة 2: فتح بطاقة الفصل غير المكتمل أولاً لعرض دروسه أو الانتقال إليه
+    chapter_panel_clicks[t_num] = chapter_panel_clicks.get(t_num, 0) + 1
     old_url = page.url
-    log(f"[تخطي المكتمل] فتح أول درس غير محلول: {chosen['txt'][:60]}")
+    log(f"[تخطي المكتمل] اختيار أول فصل غير محلول: الفصل {t_num} ({target_ch['txt'][:45]})")
 
-    if chosen["href"]:
-        full_href = urljoin(old_url, chosen["href"])
-        await page.goto(full_href, wait_until="domcontentloaded", timeout=30000)
+    if target_ch["href"]:
+        await page.goto(urljoin(old_url, target_ch["href"]), wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_timeout(1200)
-        return True
+        return "MOVED"
 
-    loc = page.locator(f"[data-les-id='{chosen['lid']}']").first
+    if chapter_panel_clicks[t_num] >= 3:
+        # مسار مباشر مضمون للفصل إذا لم تستجب بطاقة القائمة
+        direct_url = f"https://me-tp.qureo.education/chapter/{ch_base + t_num}/lecture/{ch_base + t_num}010"
+        log(f"[فتح مباشر] الدخول المباشر إلى الفصل {t_num}: {direct_url}")
+        await page.goto(direct_url, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1400)
+        return "MOVED"
+
+    loc = page.locator(f"[data-ch-id='{target_ch['cid']}']").first
     try:
         await loc.scroll_into_view_if_needed(timeout=2500)
         await loc.click(timeout=3000)
-        await smart_wait(page, old_url, max_ms=2500)
-        return True
     except Exception:
         try:
             await loc.click(force=True, timeout=2000)
-            await smart_wait(page, old_url, max_ms=2500)
-            return True
         except Exception:
-            return False
+            pass
+    await smart_wait(page, old_url, max_ms=2000)
+    return "MOVED"
 
 
-# ===================== 3) محرك الحل والتقدم داخل الدرس الفعلي =====================
+# ===================== محرك الحل والتقدم داخل الدرس الفعلي =====================
 
 FORBIDDEN_LESSON_BTNS = (
     "خروج", "تسجيل الخروج", "logout", "رجوع", "back", "إلغاء", "cancel",
@@ -717,34 +794,42 @@ async def handle_qureo_active_lesson(
     tried_per_editor: dict, solved_editors: set, clicked_y_btns: set,
     finished_lessons: set, course_home_url: str, logged_lessons: set,
 ) -> bool:
+    await wait_for_qureo_spa(page, timeout_ms=8000)
     cur_url = page.url
     try:
         full_text = await page.inner_text("body")
     except Exception:
         full_text = ""
 
-    cur_lvl = detect_level_num(full_text[:1500], cur_url)
-    cur_les = detect_lesson_num(full_text[:1500], cur_url)
+    # إذا كان الرابط المباشر غير موجود (404) نعود لقائمة الدورة
+    if "404" in full_text[:200] or "Not Found" in full_text[:200]:
+        finished_lessons.add(cur_url)
+        await page.goto(course_home_url, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1000)
+        return True
 
-    # 1) فحص محررات الأكواد القابلة للكتابة وحقن الحل المحلي فوراً
+    cur_lvl = detect_level_num(full_text[:1800], cur_url)
+    cur_les = detect_lesson_num(full_text[:1800], cur_url)
+
+    # 1) فحص محررات الأكواد القابلة للكتابة وحقن الحل المحلي مع التحقق
     editors = await find_editable_code_editors(page)
     if cur_url not in logged_lessons:
         logged_lessons.add(cur_url)
-        log(f"[داخل الدرس] الفصل {cur_lvl} - الدرس {cur_les} | محررات قابلة للحل: {len(editors)}")
+        log(f"[داخل الدرس] الفصل {cur_lvl} - الدرس {cur_les} | محررات للحل: {len(editors)}")
 
     for ed in editors:
         ed_key = (cur_url, ed["sel"], ed["idx"], round(ed["absY"] / 140))
         if ed_key in solved_editors:
             continue
         tried_ids = tried_per_editor.setdefault(ed_key, set())
-        if len(tried_ids) >= 4:
+        if len(tried_ids) >= 6:
             solved_editors.add(ed_key)
             continue
 
         match = find_local_code_solution(active_bank, ed["nearPrompt"], full_text, cur_url, tried_ids)
         if match:
             tried_ids.add(match["id"])
-            log(f"[{bank_tag}] حقن حل الفصل {match['level']} - الدرس {match['lesson']} في المحرر وتشغيله.")
+            log(f"[{bank_tag}] مطابقة الفصل {match['level']} - الدرس {match['lesson']} (محاولة {len(tried_ids)})")
             old_url = page.url
             await inject_code_and_submit(page, ed, match["code"], bank_tag)
             if page.url != old_url:
@@ -756,9 +841,15 @@ async def handle_qureo_active_lesson(
                 after_txt = ""
             if any(ok_w in after_txt for ok_w in ("إجابة صحيحة", "أحسنت", "ممتاز", "PERFECT", "الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي")):
                 solved_editors.add(ed_key)
+                # الضغط الفوري على زر الانتقال للدرس التالي إن أصبح مفعّلاً
+                await click_nearest_action_button(
+                    page, page.main_frame,
+                    ("الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي", "الفصل التالي"),
+                    ("قائمة الفصول", "خروج"), -1, "تقدم فوري",
+                )
             return True
 
-    # 2) فحص جميع الأزرار الفعالة داخل الدرس بترتيب الأولوية (مع التدرج من أعلى لأسفل حسب الموقع العمودي)
+    # 2) فحص جميع الأزرار الفعالة داخل الدرس بترتيب الأولوية
     try:
         btns = await page.evaluate(r"""() => {
             const els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"], div, span'));
@@ -777,7 +868,7 @@ async def handle_qureo_active_lesson(
                 if (!isAct) continue;
 
                 const r = el.getBoundingClientRect();
-                if (r.width < 18 || r.height < 18 || r.width > 500 || r.height > 110) continue;
+                if (r.width < 18 || r.height < 18 || r.width > 520 || r.height > 110) continue;
                 const txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
                 const href = el.getAttribute('href') || '';
                 if (!txt || txt.length > 65) continue;
@@ -797,7 +888,7 @@ async def handle_qureo_active_lesson(
         btns = []
 
     best = None
-    best_rank = (0, 0)  # (priority, absY)
+    best_rank = (0, 0)
 
     for b in btns:
         txt = b["txt"].strip()
@@ -817,16 +908,15 @@ async def handle_qureo_active_lesson(
         if any(k in low for k in ("الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي", "الفصل التالي", "السؤال التالي", "إكمال الدرس", "إنهاء الدرس", "next lesson")):
             prio = 500
         elif t_low in ("تم", "إكمال", "اكمال", "تحقق", "تأكيد", "إرسال", "التحقق من الإجابة", "فحص الإجابة", "submit", "check", "done"):
-            prio = 400
+            prio = 420
         elif "بالطبع" in txt or t_low in ("موافق", "فهمت", "حسناً", "حسنا", "نعم", "ok"):
-            prio = 320
+            prio = 340
         elif t_low in ("التالي", "متابعة", "المتابعة", "استمرار", "تخطي", "next", "continue"):
-            prio = 260
+            prio = 280
         elif "تشغيل الكود" in txt:
-            prio = 210
+            prio = 220
 
         if prio > 0:
-            # نختار أعلى أولوية، وعند التساوي نختار الزر الأسفل في الصفحة (أحدث خطوة ظهرت في الحوار)
             rank = (prio, b["absY"])
             if rank > best_rank:
                 best_rank = rank
@@ -849,19 +939,17 @@ async def handle_qureo_active_lesson(
         await smart_wait(page, old_url, max_ms=1600)
         return True
 
-    # 3) إذا انتهت كل الأزرار والمحررات في الدرس الحالي: نعلمه كمنتهٍ ونعود لصفحة الفصل لفتح الدرس التالي غير المكتمل
+    # 3) بعد انتهاء خطوات الدرس الحالي: العودة لقائمة الدورة لاختيار الدرس/الفصل التالي غير المكتمل
     finished_lessons.add(cur_url)
-    m_ch = re.search(r"(https://[^/]+/chapter/\d+)", cur_url)
-    back_url = m_ch.group(1) if m_ch else course_home_url
-    log(f"[انتهاء خطوات الدرس] الانتقال للتحقق من الدرس التالي غير المكتمل في الفصل {cur_lvl}...")
-    if back_url:
-        await page.goto(back_url, wait_until="domcontentloaded", timeout=30000)
+    log(f"[انتهاء الدرس] العودة لفحص الدرس أو الفصل التالي غير المكتمل...")
+    if course_home_url:
+        await page.goto(course_home_url, wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_timeout(1200)
         return True
     return False
 
 
-# ===================== 4) محرك الثقافة المالية (مع تخطي المكتمل) =====================
+# ===================== محرك الثقافة المالية (مع تخطي المكتمل) =====================
 
 async def handle_finance_platform(page, bank: list, tried_clicks: set, nav_clicks: dict) -> bool:
     cur_url = page.url
@@ -870,7 +958,6 @@ async def handle_finance_platform(page, bank: list, tried_clicks: set, nav_click
     except Exception:
         page_text = ""
 
-    # 1) شاشة النقاط المهمة (Checkboxes)
     try:
         unchecked = page.locator("input[type='checkbox']:not(:checked)")
         ucnt = await unchecked.count()
@@ -896,7 +983,6 @@ async def handle_finance_platform(page, bank: list, tried_clicks: set, nav_click
     except Exception:
         pass
 
-    # 2) مطابقة أسئلة الاختيار من متعدد من قاعدة الـ 650 إجابة
     if bank:
         try:
             options = await page.evaluate(r"""() => {
@@ -964,7 +1050,6 @@ async def handle_finance_platform(page, bank: list, tried_clicks: set, nav_click
                 await click_nearest_action_button(page, page.main_frame, ("تحقق", "تأكيد", "إرسال", "التالي", "إكمال", "راجعت كل حاجة", "next", "submit"), ("خروج", "رجوع"), -1, "بنك الثقافة المالية")
                 return True
 
-    # 3) التصفح داخل الثقافة المالية مع تخطي الدروس المكتملة (100% / مكتمل / completed)
     try:
         nav_items = await page.evaluate(r"""() => {
             const els = Array.from(document.querySelectorAll('a, button, [role="button"], li, div'));
@@ -1018,7 +1103,7 @@ async def handle_finance_platform(page, bank: list, tried_clicks: set, nav_click
     return False
 
 
-# ===================== تسجيل الدخول التلقائي =====================
+# ===================== تسجيل الدخول والبوابة =====================
 
 async def try_auto_login(page, username: str, password: str):
     username = (username or "").strip()
@@ -1117,7 +1202,7 @@ async def enter_qureo_portal_course(page, context, language: str):
                     await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
                 except Exception:
                     pass
-                await new_page.wait_for_timeout(1200)
+                await new_page.wait_for_timeout(1500)
                 log(f"[بوابة QUREO] تم فتح {target_course}: {new_page.url}")
                 return True, new_page
             return True, page
@@ -1158,13 +1243,14 @@ async def run_automation(cfg: dict):
         course_home_url = "https://me-tp.qureo.education/course/python_short_ar"
         target_url = "https://me-portal.qureo.education/"
 
-    log(f"{bank_tag}: تم تحميل {len(active_bank)} حل محلي جاهز (تخطي المكتمل + وضع محلي 100%).")
+    log(f"{bank_tag}: تم تحميل {len(active_bank)} حل محلي جاهز (تخطي المكتمل + حقن مؤكد).")
     STATE["current_url"] = target_url
     STATE["phase"] = f"جاري فتح المنصة ({subject})..."
 
     browser = None
     completed_chapters = set()
     finished_lessons = set()
+    chapter_panel_clicks = {}
     tried_per_editor = {}
     solved_editors = set()
     clicked_y_btns = set()
@@ -1210,7 +1296,6 @@ async def run_automation(cfg: dict):
                 cur_url = page.url
                 STATE["current_url"] = cur_url
 
-                # 0) إعادة محاولة الدخول إن بقيت الصفحة على /login
                 if "/login" in cur_url.lower():
                     if login_retries < 2:
                         login_retries += 1
@@ -1223,29 +1308,25 @@ async def run_automation(cfg: dict):
 
                 did_action = False
 
-                # مسار الثقافة المالية
                 if language == "finance":
                     STATE["phase"] = f"الخطوة {step}: حل الثقافة المالية محلياً..."
                     did_action = await handle_finance_platform(page, active_bank, tried_finance_clicks, finance_nav_clicks)
-
-                # مسار QUREO (بايثون / جافاسكريبت) بفصل واضح بين البوابة / الدورة / الفصل / الدرس
                 else:
                     if "me-portal.qureo.education" in cur_url:
                         STATE["phase"] = "فتح المنهج من بوابة QUREO..."
                         did_action, page = await enter_qureo_portal_course(page, context, language)
 
                     elif "/course/" in cur_url:
-                        STATE["phase"] = f"الخطوة {step}: فحص الفصول وتخطي المكتمل..."
-                        did_action = await navigate_qureo_course_page(page, completed_chapters)
-                        if not did_action:
-                            log("جميع الفصول الظاهرة على قائمة الدورة مكتملة (PERFECT)!")
+                        STATE["phase"] = f"الخطوة {step}: مسح قائمة الفصول وتخطي المكتمل..."
+                        res = await navigate_qureo_course_page(
+                            page, language, completed_chapters, finished_lessons, chapter_panel_clicks
+                        )
+                        if res == "ALL_DONE":
+                            log("تأكيد: جميع الفصول في قائمة الدورة مكتملة (PERFECT)!")
                             STATE["phase"] = "اكتملت جميع الفصول بنجاح"
                             STATE["progress"] = 100
                             break
-
-                    elif "/chapter/" in cur_url and not any(seg in cur_url for seg in ("/lecture/", "/exam/", "/review/", "/question/", "/challenge/", "/test/")):
-                        STATE["phase"] = f"الخطوة {step}: تخطي الدروس المكتملة وفتح أول درس غير محلول..."
-                        did_action = await navigate_qureo_chapter_page(page, course_home_url, completed_chapters, finished_lessons)
+                        did_action = (res == "MOVED")
 
                     elif any(seg in cur_url for seg in ("/lecture/", "/exam/", "/review/", "/question/", "/challenge/", "/test/")):
                         STATE["phase"] = f"الخطوة {step}: حل الدرس الفعلي من {bank_tag}..."
@@ -1257,7 +1338,7 @@ async def run_automation(cfg: dict):
                     else:
                         if course_home_url:
                             await page.goto(course_home_url, wait_until="domcontentloaded", timeout=30000)
-                            await page.wait_for_timeout(1000)
+                            await page.wait_for_timeout(1200)
                             did_action = True
 
                 if did_action:
@@ -1266,17 +1347,16 @@ async def run_automation(cfg: dict):
                     STATE["progress"] = min(98, 18 + int(step * 80 / max_steps))
                 else:
                     idle_streak += 1
-                    await page.wait_for_timeout(1200)
-                    if idle_streak >= 4:
-                        log("اكتملت المهام المتاحة في هذه الجلسة.")
-                        STATE["phase"] = "اكتملت الجلسة بنجاح"
-                        STATE["progress"] = 100
+                    await page.wait_for_timeout(1500)
+                    if idle_streak >= 5:
+                        log("توقف البحث بعد 5 محاولات انتظار — راجع سطر [تشخيص الدورة] بالأعلى.")
+                        STATE["phase"] = "انتهت المحاولة — راجع السجل"
                         break
 
-            if not STATE["stop_requested"] and STATE["progress"] < 100:
+            if not STATE["stop_requested"] and STATE["progress"] < 100 and idle_streak < 5:
                 STATE["phase"] = "اكتملت الدورة الحالية بنجاح"
                 STATE["progress"] = 100
-                log("انتهت الدورة الحالية (يمكنك البدء مرة أخرى للاستكمال).")
+                log("انتهت الدورة الحالية بنجاح.")
 
     except Exception as e:
         log(f"خطأ أثناء التشغيل: {str(e)}")
