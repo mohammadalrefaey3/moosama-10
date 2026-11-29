@@ -1,13 +1,9 @@
 import asyncio
 import base64
-import html
 import json
 import os
 import re
-import sys
 from datetime import datetime
-from html.parser import HTMLParser
-from urllib.parse import urljoin
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,14 +21,6 @@ app.add_middleware(
 )
 
 BANK_FILE = "answers_python.json"
-PYTHON_HUB_URL = "https://www.efrah7.com/2026/09/qureo-python-second-secondary.html"
-EXTRA_PYTHON_URL = "https://qureoeducationsolve.vercel.app/"
-
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
-}
 
 STATE = {
     "running": False,
@@ -50,8 +38,8 @@ ACTIVE_TASK = None
 def log(msg: str):
     t = datetime.now().strftime("%H:%M:%S")
     STATE["logs"].append(f"[{t}] {msg}")
-    if len(STATE["logs"]) > 160:
-        STATE["logs"] = STATE["logs"][-160:]
+    if len(STATE["logs"]) > 180:
+        STATE["logs"] = STATE["logs"][-180:]
     print(f"[{t}] {msg}", flush=True)
 
 
@@ -73,8 +61,10 @@ def detect_level_num(text: str, url: str = "") -> int:
         r"python[\-_a-z]*0?(\d{1,2})",
         r"level[\-_/\s]*0?(\d{1,2})",
         r"chapter[\-_/\s]*0?(\d{1,2})",
+        r"stage[\-_/\s]*0?(\d{1,2})",
         r"المستوى\s*(?:ال)?(\d{1,2})",
         r"المستوي\s*(?:ال)?(\d{1,2})",
+        r"الفصل\s*(?:ال)?(\d{1,2})",
         r"مستوى\s*(\d{1,2})",
     ]
     for pat in patterns:
@@ -94,6 +84,7 @@ def detect_lesson_num(text: str, url: str = "") -> int:
     patterns = [
         r"lesson[\-_/\s]*0?(\d{1,2})",
         r"question[\-_/\s]*0?(\d{1,2})",
+        r"step[\-_/\s]*0?(\d{1,2})",
         r"الدرس\s*(\d{1,2})",
         r"التدريب\s*(\d{1,2})",
         r"السؤال\s*(\d{1,2})",
@@ -231,29 +222,85 @@ FORBIDDEN_NAV = (
     "tofas", "توفاس", "sprix portal", "رجوع", "back", "إلغاء", "cancel",
     "privacy", "terms", "الخصوصية", "الشروط", "تغيير اللغة", "language",
     "نسيت كلمة", "forgot", "إنشاء حساب", "register", "sign up",
+    "all rights reserved",
 )
 
 
-async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dict, logged_urls: set):
+async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dict, logged_screens: set):
     cur_url = page.url
+
+    # 1) دخول مباشر لبطاقة Python أو JavaScript من بوابة QUREO الرئيسية
+    if "me-portal.qureo.education" in cur_url and "login" not in cur_url:
+        target_course = "Python" if language == "python" else "JavaScript"
+        portal_key = (cur_url, f"course:{target_course}")
+        if nav_clicks.get(portal_key, 0) < 2:
+            try:
+                loc = page.get_by_text(target_course, exact=True).first
+                if await loc.count() == 0:
+                    loc = page.get_by_text(target_course, exact=False).first
+                if await loc.count() > 0 and await loc.is_visible(timeout=2000):
+                    nav_clicks[portal_key] = nav_clicks.get(portal_key, 0) + 1
+                    pages_before = len(context.pages)
+                    log(f"[تصفح محلي] الدخول مباشرة إلى بطاقة منهج: {target_course}")
+                    try:
+                        await loc.click(timeout=4000)
+                    except Exception:
+                        box = await loc.bounding_box()
+                        if box:
+                            await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                    await page.wait_for_timeout(5000)
+
+                    if len(context.pages) > pages_before:
+                        new_page = context.pages[-1]
+                        try:
+                            await new_page.wait_for_load_state("domcontentloaded", timeout=20000)
+                        except Exception:
+                            pass
+                        await new_page.wait_for_timeout(3500)
+                        log(f"[تصفح محلي] تم فتح منهج {target_course} في تبويب جديد: {new_page.url}")
+                        return True, new_page
+
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=10000)
+                    except Exception:
+                        pass
+                    return True, page
+            except Exception as e:
+                log(f"[تصفح محلي] تعذر الضغط المباشر على {target_course}: {str(e)[:80]}")
+
+    # 2) فحص شامل للأزرار والروابط وكل البطاقات التفاعلية (cursor: pointer)
     try:
-        items = await page.evaluate("""() => {
-            const els = Array.from(document.querySelectorAll('a, button, [role="button"], [onclick]'));
+        items = await page.evaluate(r"""() => {
+            const all = Array.from(document.querySelectorAll('a, button, [role="button"], [onclick], div, li, span, p, img'));
             const out = [];
-            for (let i = 0; i < els.length; i++) {
-                const el = els[i];
-                const r = el.getBoundingClientRect();
-                if (r.width < 12 || r.height < 12) continue;
+            const seen = new Set();
+            for (const el of all) {
+                const tag = el.tagName.toLowerCase();
+                const isNative = (tag === 'a' || tag === 'button' || el.getAttribute('role') === 'button' || el.hasAttribute('onclick'));
                 const style = window.getComputedStyle(el);
                 if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-                const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                const isPointer = (style.cursor === 'pointer');
+                if (!isNative && !isPointer) continue;
+
+                const r = el.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12) continue;
+                if (r.width > 950 && r.height > 550) continue;
+
+                const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
                 const href = el.getAttribute('href') || '';
                 if (!txt && !href) continue;
+
+                const cx = Math.round(r.left + r.width / 2);
+                const cy = Math.round(r.top + r.height / 2);
+                const dedup = `${txt.slice(0, 40)}@${Math.round(cx / 18)}@${Math.round(cy / 18)}`;
+                if (seen.has(dedup)) continue;
+                seen.add(dedup);
+
                 out.push({
                     txt: txt.slice(0, 90),
                     href: href.slice(0, 180),
-                    x: Math.round(r.left + r.width / 2),
-                    y: Math.round(r.top + r.height / 2)
+                    x: cx,
+                    y: cy
                 });
             }
             return out;
@@ -261,13 +308,15 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
     except Exception:
         items = []
 
-    if cur_url not in logged_urls:
-        logged_urls.add(cur_url)
-        try:
-            snippet = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
-        except Exception:
-            snippet = ""
-        labels = [it["txt"] or it["href"] for it in items[:8]]
+    try:
+        snippet = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:180]
+    except Exception:
+        snippet = ""
+
+    screen_sig = (cur_url, snippet[:60])
+    if screen_sig not in logged_screens:
+        logged_screens.add(screen_sig)
+        labels = [it["txt"] or it["href"] for it in items[:10]]
         log(f"[تشخيص الصفحة] {cur_url} | عناصر: {len(items)} | أزرار: {labels} | نص: {snippet}")
 
     best = None
@@ -293,10 +342,11 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
 
         if any(k in low for k in (
             "الدرس التالي", "ابدأ التعلم", "ابدأ الدرس", "متابعة التعلم", "استكمال",
-            "استمرار", "ابدأ الآن", "بدء", "ابدأ", "التالي", "متابعة",
-            "next", "continue", "resume", "start learning", "start", "enter", "play",
+            "استمرار", "ابدأ الآن", "بدء", "ابدأ", "التالي", "متابعة", "تخطي",
+            "next", "continue", "resume", "start learning", "start", "enter", "play", "skip",
             "موافق", "حسناً", "حسنا", "فهمت", "ok", "got it", "close", "إغلاق",
-            "الدخول إلى", "الانتقال إلى", "قائمة الدروس", "الدروس", "المستوى", "level", "lesson", "chapter",
+            "الدخول إلى", "الانتقال إلى", "قائمة الدروس", "الدروس", "المستوى", "الفصل",
+            "level", "lesson", "chapter", "challenge", "تحدي", "التدريب",
         )):
             score += 85
 
@@ -315,14 +365,13 @@ async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dic
         await page.mouse.click(best["x"], best["y"])
         await page.wait_for_timeout(3500)
 
-        # إذا فتح الزر تبويباً جديداً ننتقل إليه تلقائياً
         if len(context.pages) > pages_before:
             new_page = context.pages[-1]
             try:
                 await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
             except Exception:
                 pass
-            await new_page.wait_for_timeout(2500)
+            await new_page.wait_for_timeout(3000)
             log(f"[تصفح محلي] تم الانتقال للتبويب الجديد: {new_page.url}")
             return True, new_page
 
@@ -501,7 +550,7 @@ async def run_automation(cfg: dict):
     browser = None
     tried_per_url = {}
     nav_clicks = {}
-    logged_urls = set()
+    logged_screens = set()
 
     try:
         async with async_playwright() as p:
@@ -565,15 +614,15 @@ async def run_automation(cfg: dict):
                                 STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
                                 continue
 
-                    # 2) تصفح محلي ذكي بدون استدعاء Gemini AI (يتعامل مع الداشبورد والأزرار والتبويبات الجديدة)
-                    nav_done, page = await try_local_qureo_navigate(page, context, language, nav_clicks, logged_urls)
+                    # 2) تصفح محلي ذكي بدون Gemini AI
+                    nav_done, page = await try_local_qureo_navigate(page, context, language, nav_clicks, logged_screens)
                     if nav_done:
                         STATE["phase"] = f"الخطوة {step}: التنقل التلقائي داخل المنصة..."
                         STATE["steps_done"] = step
                         STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
                         continue
 
-                    # 3) الاحتياطي الأخير: استدعاء Gemini AI فقط إذا لم يجد التصفح المحلي أي زر معروف
+                    # 3) الاحتياطي الأخير: Gemini AI
                     STATE["phase"] = f"الخطوة {step}: تحليل الشاشة بواسطة Gemini AI..."
                     img_bytes = await page.screenshot(type="jpeg", quality=65)
                     img_b64 = base64.b64encode(img_bytes).decode("utf-8")
