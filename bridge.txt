@@ -1,18 +1,13 @@
 import asyncio
-import base64
 import hashlib
-import html
 import json
 import os
 import re
-import sys
 from datetime import datetime
-from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-import httpx
 from playwright.async_api import async_playwright
 
 app = FastAPI()
@@ -29,23 +24,6 @@ PY_BANK_FILE = "answers_python.json"
 JS_BANK_FILE = "answers_javascript.json"
 FIN_BANK_FILE = "answers_finance.json"
 
-PYTHON_HUB_URL = "https://www.efrah7.com/2026/09/qureo-python-second-secondary.html"
-JS_HUB_URLS = [
-    "https://www.efrah7.com/2026/09/qureo-54-levels-solutions-javascript.html",
-    "https://www.efrah7.com/2025/12/qureo-42-levels-solutions.html",
-    "https://www.efrah7.com/2026/10/qureo-first-secondary-solutions.html",
-]
-FINANCE_HUB_URLS = [
-    "https://www.efrah7.com/2026/10/financial-literacy-second-secondary-all-levels.html",
-    "https://www.efrah7.com/2026/10/financial-literacy-second-secondary-2027.html",
-]
-
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
-}
-
 STATE = {
     "running": False,
     "stop_requested": False,
@@ -57,16 +35,14 @@ STATE = {
 }
 
 ACTIVE_TASK = None
-
-ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
 DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 
 
 def log(msg: str):
     t = datetime.now().strftime("%H:%M:%S")
     STATE["logs"].append(f"[{t}] {msg}")
-    if len(STATE["logs"]) > 260:
-        STATE["logs"] = STATE["logs"][-260:]
+    if len(STATE["logs"]) > 280:
+        STATE["logs"] = STATE["logs"][-280:]
     print(f"[{t}] {msg}", flush=True)
 
 
@@ -83,45 +59,10 @@ def tokenize(text: str):
     return set(w for w in norm_ar(text).split() if len(w) >= 2)
 
 
-def detect_arabic_ordinal(text: str) -> int:
-    s = norm_ar(text)
-    tens_map = [
-        ("خمسون", 50), ("خمسين", 50),
-        ("اربعون", 40), ("اربعين", 40),
-        ("ثلاثون", 30), ("ثلاثين", 30),
-        ("عشرون", 20), ("عشرين", 20),
-    ]
-    units_map = [
-        ("تاسع", 9), ("ثامن", 8), ("سابع", 7), ("سادس", 6),
-        ("خامس", 5), ("رابع", 4), ("ثالث", 3), ("ثاني", 2),
-        ("حادي", 1), ("اول", 1),
-    ]
-    for tw, tv in tens_map:
-        for uw, uv in units_map:
-            if re.search(rf"(?:ال)?{uw}\s+وال?{tw}", s):
-                return tv + uv
-        if re.search(rf"\b(?:ال)?{tw}\b", s):
-            return tv
-    for uw, uv in units_map:
-        if re.search(rf"(?:ال)?{uw}\s+عشر", s):
-            return 10 + uv
-    if re.search(r"\b(?:ال)?عاشر\b", s):
-        return 10
-    for uw, uv in units_map:
-        if re.search(rf"\b(?:ال)?{uw}\b", s):
-            return uv
-    return 0
-
-
 def detect_level_num(text: str, url: str = "") -> int:
-    clean_url = re.sub(r"/202\d/\d{2}/", "/", url)
-    ar_patterns = [
-        r"الفصل\s*(?:ال)?(\d{1,2})\b",
-        r"المستو[ىي]\s*(?:ال)?(\d{1,2})\b",
-        r"مستو[ىي]\s*(\d{1,2})\b",
-    ]
-    for pat in ar_patterns:
-        m = re.search(pat, text)
+    clean_url = re.sub(r"/202\d/\d{2}/", "/", url or "")
+    for pat in (r"الفصل\s*(?:ال)?(\d{1,2})\b", r"المستو[ىي]\s*(?:ال)?(\d{1,2})\b", r"مستو[ىي]\s*(\d{1,2})\b"):
+        m = re.search(pat, text or "")
         if m:
             num = int(m.group(1))
             if 1 <= num <= 60:
@@ -133,50 +74,27 @@ def detect_level_num(text: str, url: str = "") -> int:
         if 1 <= num <= 60:
             return num
 
-    en_patterns = [
-        r"(?:python|javascript|js|qureo|literacy|level|chapter|stage)[\-_a-z/\s]*?0?(\d{1,2})(?:\.html|\b)",
-        r"(\d{1,2})\.html$",
-    ]
-    for pat in en_patterns:
-        m = re.search(pat, clean_url, flags=re.IGNORECASE)
-        if m:
-            num = int(m.group(1))
-            if 1 <= num <= 60:
-                return num
-
-    m_ord = re.search(r"(?:المستو[ىي]|الفصل)\s+([^\|\-\n\d]{3,35})", text)
-    if m_ord:
-        ord_val = detect_arabic_ordinal(m_ord.group(1))
-        if 1 <= ord_val <= 60:
-            return ord_val
+    m_en = re.search(r"(?:level|chapter|stage)[\-_/\s]*0?(\d{1,2})\b", f"{clean_url} {text}", flags=re.IGNORECASE)
+    if m_en:
+        num = int(m_en.group(1))
+        if 1 <= num <= 60:
+            return num
     return 0
 
 
 def detect_lesson_num(text: str, url: str = "") -> int:
-    ar_patterns = [
-        r"الدرس\s*(?:ال)?(\d{1,2})\b",
-        r"التدريب\s*(?:ال)?(\d{1,2})\b",
-        r"السؤال\s*(?:ال)?(\d{1,2})\b",
-        r"سؤال\s*(\d{1,2})\b",
-    ]
-    for pat in ar_patterns:
-        m = re.search(pat, text)
+    for pat in (r"الدرس\s*(?:ال)?(\d{1,2})\b", r"التدريب\s*(?:ال)?(\d{1,2})\b", r"السؤال\s*(?:ال)?(\d{1,2})\b"):
+        m = re.search(pat, text or "")
         if m:
             num = int(m.group(1))
             if 1 <= num <= 40:
                 return num
 
-    m_lec = re.search(r"(?:lecture|question|challenge|exercise)/\d{5,6}(\d{2})\d\b", url, flags=re.IGNORECASE)
+    m_lec = re.search(r"(?:lecture|question|challenge|exercise|exam|review)/\d{5,6}(\d{2})\d\b", url or "", flags=re.IGNORECASE)
     if m_lec:
         num = int(m_lec.group(1))
         if 1 <= num <= 40:
             return num
-
-    m_ord = re.search(r"(?:الدرس|السؤال|التدريب)\s+([^\|\-\n\d]{3,28})", text)
-    if m_ord:
-        ord_val = detect_arabic_ordinal(m_ord.group(1))
-        if 1 <= ord_val <= 40:
-            return ord_val
     return 0
 
 
@@ -191,17 +109,14 @@ def load_json_bank(filepath: str):
         return []
 
 
-# ===================== انتظار ذكي سريع =====================
-
-async def smart_wait(page, old_url: str, max_ms: int = 1800, settle_ms: int = 650):
+async def smart_wait(page, old_url: str, max_ms: int = 1800, settle_ms: int = 700):
     elapsed = 0
-    step_ms = 200
     while elapsed < max_ms:
-        await page.wait_for_timeout(step_ms)
-        elapsed += step_ms
+        await page.wait_for_timeout(200)
+        elapsed += 200
         if page.url != old_url:
             try:
-                await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                await page.wait_for_load_state("domcontentloaded", timeout=6000)
             except Exception:
                 pass
             await page.wait_for_timeout(settle_ms)
@@ -211,19 +126,20 @@ async def smart_wait(page, old_url: str, max_ms: int = 1800, settle_ms: int = 65
 
 # ===================== محرك المطابقة المحلي للأكواد =====================
 
-def find_local_code_solution(bank: list, page_text: str, url: str, tried_ids: set):
+def find_local_code_solution(bank: list, prompt_text: str, full_text: str, url: str, tried_ids: set):
     if not bank:
         return None
-    cur_lvl = detect_level_num(page_text, url)
-    cur_lesson = detect_lesson_num(page_text, url)
-    page_tokens = tokenize(page_text[:4500])
-    quoted_strings = set(re.findall(r'["\']([^"\']{2,45})["\']', page_text))
+    cur_lvl = detect_level_num(full_text[:1500], url)
+    cur_lesson = detect_lesson_num(full_text[:1500], url)
+    focus_text = (prompt_text or full_text)[:4500]
+    page_tokens = tokenize(focus_text)
+    quoted_strings = set(re.findall(r'["\']([^"\']{2,45})["\']', focus_text))
     en_identifiers = {
-        w for w in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]{2,25}\b", page_text[:3500])
+        w for w in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]{2,25}\b", focus_text)
         if w.lower() not in (
             "python", "javascript", "qureo", "print", "console", "log",
             "true", "false", "none", "return", "input", "range", "let", "const", "var",
-            "switch", "case", "break", "default", "function", "perfect",
+            "switch", "case", "break", "default", "function", "perfect", "clear",
         )
     }
 
@@ -235,19 +151,19 @@ def find_local_code_solution(bank: list, page_text: str, url: str, tried_ids: se
             continue
         score = 0
         if cur_lvl and item.get("level") == cur_lvl:
-            score += 55
+            score += 60
         elif cur_lvl and item.get("level") and item.get("level") != cur_lvl:
             continue
 
         if cur_lesson and item.get("lesson") == cur_lesson:
-            score += 30
+            score += 32
         if item.get("is_answer"):
             score += 18
 
         code_txt = item.get("code", "")
         for qs in quoted_strings:
             if qs in code_txt:
-                score += 26
+                score += 28
 
         id_hits = sum(1 for ident in en_identifiers if ident in code_txt)
         score += min(id_hits * 12, 36)
@@ -280,9 +196,681 @@ def text_similarity(a: str, b: str) -> float:
     return (2.0 * inter) / (len(ta) + len(tb))
 
 
-# ===================== حل الثقافة المالية محلياً =====================
+# ===================== كاشف وحقن محررات الأكواد =====================
 
-async def try_solve_local_finance(page, bank: list, page_text: str, cur_url: str, tried_clicks: set) -> bool:
+async def find_editable_code_editors(page):
+    """يكشف محررات التمارين القابلة للكتابة بدقة (بدون خلطها بمحررات الأمثلة)."""
+    frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+    editors = []
+    for f_idx, frame in enumerate(frames):
+        try:
+            found = await frame.evaluate(
+                r"""(fIdx) => {
+                    const sels = ['.monaco-editor', '.ace_editor', '.cm-editor', '.CodeMirror', 'textarea', '[contenteditable="true"]'];
+                    const out = [];
+                    const seenRect = new Set();
+                    let eid = fIdx * 2000;
+                    for (const sel of sels) {
+                        const nodes = Array.from(document.querySelectorAll(sel));
+                        for (let idx = 0; idx < nodes.length; idx++) {
+                            const el = nodes[idx];
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 90 || r.height < 34) continue;
+                            const st = window.getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.4) continue;
+
+                            const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                            if (cls.includes('readonly') || cls.includes('read-only') || cls.includes('ace_read-only')) continue;
+                            if (el.hasAttribute('readonly') || el.hasAttribute('disabled') || el.getAttribute('aria-readonly') === 'true') continue;
+                            if (el.tagName.toLowerCase() === 'textarea' && (el.readOnly || el.disabled)) continue;
+                            // تجاهل textarea المخفية الداخلية داخل ace/monaco/cm لأننا نلتقط الحاوية الأصلية
+                            if (el.tagName.toLowerCase() === 'textarea' && (cls.includes('ace_text-input') || cls.includes('inputarea'))) continue;
+
+                            const absY = Math.round(r.top + (window.scrollY || 0));
+                            const rkey = `${Math.round(r.left / 24)}@${Math.round(absY / 24)}`;
+                            if (seenRect.has(rkey)) continue;
+                            seenRect.add(rkey);
+
+                            // التحقق الدقيق إن كان المحرر مثال شرح فقط (فقط ضمن الحاوية المباشرة الصغيرة)
+                            let isExample = false;
+                            let nearPrompt = '';
+                            let cur = el.parentElement;
+                            for (let d = 0; d < 4 && cur; d++) {
+                                const pr = cur.getBoundingClientRect();
+                                const pt = (cur.innerText || '').replace(/\s+/g, ' ').trim();
+                                if (pt.length > 40 && pt.length < 1800) {
+                                    nearPrompt = pt;
+                                }
+                                if (pr.height < 650 && pt.length < 700) {
+                                    const hasExampleBtn = pt.includes('إعادة تشغيل المثال');
+                                    const hasSubmitBtn = /\bتم\b/.test(pt) || pt.includes('تحقق من الإجابة') || pt.includes('فحص الإجابة');
+                                    if (hasExampleBtn && !hasSubmitBtn) {
+                                        isExample = true;
+                                        break;
+                                    }
+                                }
+                                cur = cur.parentElement;
+                            }
+                            if (isExample) continue;
+
+                            eid++;
+                            el.setAttribute('data-ed-id', String(eid));
+                            const existing = (el.value || el.innerText || '').replace(/\s+/g, ' ').trim();
+                            out.push({
+                                eid, sel, idx, absY,
+                                existingLen: existing.length,
+                                nearPrompt: nearPrompt.slice(0, 1400)
+                            });
+                        }
+                    }
+                    return out;
+                }""",
+                f_idx + 1,
+            )
+            for item in found:
+                item["frame"] = frame
+                editors.append(item)
+        except Exception:
+            continue
+    editors.sort(key=lambda x: x["absY"])
+    return editors
+
+
+async def click_nearest_action_button(page, frame, keywords: tuple, skip_keywords: tuple, ref_y: int = -1, tag_label: str = "تحكم") -> str:
+    """يضغط على أقرب زر فعّال (أو الأسفل في الصفحة) مطابق للكلمات المطلوبة."""
+    target_frames = [frame, page.main_frame] if (frame and frame != page.main_frame) else [page.main_frame]
+    candidates = []
+    for f_idx, tf in enumerate(target_frames):
+        try:
+            btns = await tf.evaluate(
+                r"""(fIdx) => {
+                    const els = Array.from(document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"], div, span'));
+                    const out = [];
+                    const seen = new Set();
+                    let rid = 7000 + fIdx * 1000;
+                    for (const el of els) {
+                        const tag = el.tagName.toLowerCase();
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.55) continue;
+                        if (st.pointerEvents === 'none') continue;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                        const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                        if (cls.includes('disabled') && !cls.includes('not-disabled')) continue;
+                        const isAct = (tag === 'button' || tag === 'a' || tag === 'input' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
+                        if (!isAct) continue;
+
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 18 || r.height < 18 || r.width > 480 || r.height > 110) continue;
+                        const txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+                        if (!txt || txt.length > 55) continue;
+
+                        const absY = Math.round(r.top + (window.scrollY || 0));
+                        const key = `${txt}@${Math.round(absY / 25)}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        rid++;
+                        el.setAttribute('data-act-id', String(rid));
+                        out.push({txt, rid, absY});
+                    }
+                    return out;
+                }""",
+                f_idx + 1,
+            )
+            for b in btns:
+                b["frame"] = tf
+                candidates.append(b)
+        except Exception:
+            continue
+
+    for kw in keywords:
+        matched = []
+        for b in candidates:
+            low = b["txt"].lower()
+            if any(sk in low for sk in skip_keywords):
+                continue
+            if (len(kw) <= 3 and low == kw) or (len(kw) > 3 and kw in low):
+                matched.append(b)
+        if matched:
+            if ref_y >= 0:
+                matched.sort(key=lambda x: abs(x["absY"] - ref_y))
+            else:
+                matched.sort(key=lambda x: -x["absY"])
+            chosen = matched[0]
+            btn_loc = chosen["frame"].locator(f"[data-act-id='{chosen['rid']}']").first
+            old_url = page.url
+            try:
+                await btn_loc.scroll_into_view_if_needed(timeout=2000)
+                await btn_loc.click(timeout=2500)
+            except Exception:
+                try:
+                    await btn_loc.click(force=True, timeout=2000)
+                except Exception:
+                    continue
+            log(f"[{tag_label}] الضغط على ({chosen['txt']}).")
+            await smart_wait(page, old_url, max_ms=1500)
+            return chosen["txt"]
+    return ""
+
+
+async def inject_code_and_submit(page, ed: dict, code: str, tag_label: str):
+    frame = ed["frame"]
+    loc = frame.locator(f"[data-ed-id='{ed['eid']}']").first
+    try:
+        await loc.scroll_into_view_if_needed(timeout=2500)
+    except Exception:
+        pass
+
+    pasted = False
+    try:
+        pasted = await frame.evaluate(
+            """({eid, code}) => {
+                const el = document.querySelector(`[data-ed-id="${eid}"]`);
+                if (!el) return false;
+                if (window.ace && typeof window.ace.edit === 'function' && (el.classList.contains('ace_editor') || el.env)) {
+                    try {
+                        const aed = el.env && el.env.editor ? el.env.editor : window.ace.edit(el);
+                        aed.setValue(code, 1);
+                        return true;
+                    } catch (e) {}
+                }
+                if (el.CodeMirror && typeof el.CodeMirror.setValue === 'function') {
+                    el.CodeMirror.setValue(code);
+                    return true;
+                }
+                if (window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === 'function') {
+                    const models = window.monaco.editor.getModels();
+                    if (models && models.length > 0) {
+                        models[models.length - 1].setValue(code);
+                        return true;
+                    }
+                }
+                if (el.tagName && el.tagName.toLowerCase() === 'textarea') {
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                    setter.call(el, code);
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    return true;
+                }
+                return false;
+            }""",
+            {"eid": str(ed["eid"]), "code": code},
+        )
+    except Exception:
+        pasted = False
+
+    if not pasted:
+        try:
+            await loc.click(timeout=2500)
+            await page.wait_for_timeout(180)
+            await page.keyboard.press("Control+A")
+            await page.keyboard.press("Backspace")
+            await page.wait_for_timeout(120)
+            try:
+                await page.evaluate("async (text) => { await navigator.clipboard.writeText(text); }", code)
+                await page.keyboard.press("Control+V")
+            except Exception:
+                await page.keyboard.insert_text(code)
+            await page.wait_for_timeout(250)
+        except Exception:
+            pass
+
+    skip_kw = ("مثال", "إعادة", "أعد", "reset", "example", "تلميح", "hint", "أعلى", "قائمة الفصول")
+    ref_y = ed["absY"] + 180
+
+    # 1) تشغيل الكود
+    await click_nearest_action_button(page, frame, ("تشغيل الكود", "تشغيل", "run code", "run"), skip_kw, ref_y, tag_label)
+    # 2) تسليم/فحص الإجابة
+    await click_nearest_action_button(
+        page, frame,
+        ("تم", "التحقق من الإجابة", "تحقق من الإجابة", "فحص الإجابة", "إرسال الإجابة", "تأكيد الإجابة", "تحقق", "إرسال", "تأكيد", "submit", "check"),
+        skip_kw, ref_y, tag_label,
+    )
+
+
+# ===================== 1) التصفح الذكي لصفحة الدورة (تخطي الفصول المكتملة) =====================
+
+async def navigate_qureo_course_page(page, completed_chapters: set) -> bool:
+    """يمسح جميع الفصول في صفحة الدورة، يتجاهل كل فصل مكتمل (PERFECT/CLEAR)، ويفتح أول فصل غير مكتمل."""
+    # تمرير سريع لأسفل ثم لأعلى لضمان تحميل كل البطاقات الكسولة (Lazy-loaded)
+    try:
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(500)
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+    try:
+        chapters = await page.evaluate(r"""() => {
+            const out = [];
+            const seen = new Set();
+            let cid = 1000;
+
+            const isDoneCard = (node) => {
+                const t = (node.innerText || '').toUpperCase();
+                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+                if (t.includes('PERFECT') || t.includes('CLEAR') || t.includes('100%') || t.includes('مكتمل')) return true;
+                if (cls.includes('perfect') || cls.includes('cleared') || cls.includes('completed')) return true;
+                return false;
+            };
+
+            const isLockedCard = (node) => {
+                const st = window.getComputedStyle(node);
+                if (parseFloat(st.opacity) < 0.45 || st.pointerEvents === 'none') return true;
+                if (node.disabled || node.getAttribute('aria-disabled') === 'true') return true;
+                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+                if (cls.includes('lock') || cls.includes('disabled')) return true;
+                return false;
+            };
+
+            // 1) البحث أولاً عن روابط الفصول المباشرة <a href="/chapter/...">
+            const links = Array.from(document.querySelectorAll('a[href*="/chapter/"]'));
+            for (const a of links) {
+                const href = a.getAttribute('href') || '';
+                const m = href.match(/chapter\/\d{3,4}(\d{2})/);
+                const txt = (a.innerText || '').replace(/\s+/g, ' ').trim();
+                const mTxt = txt.match(/^(\d{1,2})\b/);
+                const num = m ? parseInt(m[1], 10) : (mTxt ? parseInt(mTxt[1], 10) : 0);
+                if (!href || seen.has(href)) continue;
+                seen.add(href);
+
+                let card = a;
+                let cur = a;
+                for (let d = 0; d < 4 && cur; d++) {
+                    const r = cur.getBoundingClientRect();
+                    if (r.height > 40 && r.height < 260 && (cur.innerText || '').length < 350) {
+                        card = cur;
+                    }
+                    cur = cur.parentElement;
+                }
+                cid++;
+                a.setAttribute('data-ch-id', String(cid));
+                out.push({
+                    cid, num, href, txt: txt.slice(0, 80),
+                    done: isDoneCard(a) || isDoneCard(card),
+                    locked: isLockedCard(a) || isLockedCard(card)
+                });
+            }
+
+            // 2) إذا كانت البطاقات بدون <a href> (عناصر div/li تفاعلية مرقمة 1..54)
+            if (out.length === 0) {
+                const els = Array.from(document.querySelectorAll('li, div, button, [role="button"]'));
+                for (const el of els) {
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden') continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 120 || r.height < 30 || r.height > 240) continue;
+                    const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (txt.length < 3 || txt.length > 180) continue;
+                    const m = txt.match(/^(?:الفصل\s*)?(\d{1,2})\s+([^\d].+)/);
+                    if (!m) continue;
+                    const num = parseInt(m[1], 10);
+                    if (num < 1 || num > 60 || seen.has(`num:${num}`)) continue;
+                    if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && !el.querySelector('a, button')) continue;
+                    seen.add(`num:${num}`);
+                    cid++;
+                    el.setAttribute('data-ch-id', String(cid));
+                    out.push({
+                        cid, num, href: '', txt: txt.slice(0, 80),
+                        done: isDoneCard(el),
+                        locked: isLockedCard(el)
+                    });
+                }
+            }
+            return out;
+        }""")
+    except Exception:
+        chapters = []
+
+    if not chapters:
+        return False
+
+    done_nums = []
+    unsolved = []
+    for ch in chapters:
+        key_id = ch["href"] or f"ch:{ch['num']}"
+        if ch["done"] or ch["num"] in completed_chapters or key_id in completed_chapters:
+            done_nums.append(ch["num"])
+            continue
+        if ch["locked"]:
+            continue
+        unsolved.append(ch)
+
+    unsolved.sort(key=lambda x: x["num"] if x["num"] > 0 else 999)
+    log(f"[قائمة الفصول] مكتمل (تم تخطيه): {len(done_nums)} | غير مكتمل: {[x['num'] for x in unsolved[:10]]}")
+
+    if not unsolved:
+        return False
+
+    chosen = unsolved[0]
+    old_url = page.url
+    log(f"[تخطي المكتمل] فتح أول فصل غير محلول: الفصل {chosen['num']} ({chosen['txt'][:45]})")
+
+    if chosen["href"]:
+        full_href = urljoin(old_url, chosen["href"])
+        await page.goto(full_href, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1200)
+        return True
+
+    loc = page.locator(f"[data-ch-id='{chosen['cid']}']").first
+    try:
+        await loc.scroll_into_view_if_needed(timeout=2500)
+        await loc.click(timeout=3000)
+        await smart_wait(page, old_url, max_ms=2500)
+        return True
+    except Exception:
+        try:
+            await loc.click(force=True, timeout=2000)
+            await smart_wait(page, old_url, max_ms=2500)
+            return True
+        except Exception:
+            return False
+
+
+# ===================== 2) التصفح الذكي لصفحة الفصل (تخطي الدروس المكتملة) =====================
+
+async def navigate_qureo_chapter_page(page, course_home_url: str, completed_chapters: set, finished_lessons: set) -> bool:
+    """يفحص الدروس داخل الفصل (/chapter/XXXXX)، يتجاهل كل درس مكتمل (PERFECT/CLEAR)، ويفتح أول درس غير محلول."""
+    cur_url = page.url
+    try:
+        body_txt = await page.inner_text("body")
+    except Exception:
+        body_txt = ""
+    cur_lvl = detect_level_num(body_txt[:1000], cur_url)
+
+    try:
+        lessons = await page.evaluate(r"""() => {
+            const out = [];
+            const seen = new Set();
+            let lid = 3000;
+
+            const isDoneEl = (node) => {
+                const t = (node.innerText || '').toUpperCase();
+                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+                if (t.includes('PERFECT') || t.includes('CLEAR') || t.includes('100%') || t.includes('مكتمل')) return true;
+                if (cls.includes('perfect') || cls.includes('cleared') || cls.includes('completed')) return true;
+                return false;
+            };
+
+            const sels = 'a[href*="/lecture/"], a[href*="/exam/"], a[href*="/review/"], a[href*="/question/"], a[href*="/challenge/"], button, [role="button"], li, div';
+            const els = Array.from(document.querySelectorAll(sels));
+            for (const el of els) {
+                const tag = el.tagName.toLowerCase();
+                const href = el.getAttribute('href') || '';
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.45) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 40 || r.height < 22 || r.height > 200) continue;
+
+                const isLessonHref = /\/(lecture|exam|review|question|challenge)\//.test(href);
+                const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                if (!txt && !isLessonHref) continue;
+                if (txt.length > 140) continue;
+
+                const low = (txt + ' ' + href).toLowerCase();
+                if (/(\/course\/|\/qureo|الصفحة الرئيسية|قائمة الفصول|تسجيل الخروج|logout|خروج|أعلى|رجوع)/.test(low)) continue;
+
+                const isClickable = (tag === 'a' || tag === 'button' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
+                if (!isLessonHref && !isClickable) continue;
+
+                // إذا لم يكن رابط درس صريح، نقبله فقط لو يبدو كصف درس (رقم أو مراجعة أو اختبار أو ابدأ)
+                const looksLikeLesson = isLessonHref || /^(\d{1,2})\s+/.test(txt) || /(مراجعة الفهم|اختبار|تحدي|الدرس|ابدأ)/.test(txt);
+                if (!looksLikeLesson) continue;
+
+                let row = el;
+                let cur = el;
+                for (let d = 0; d < 3 && cur; d++) {
+                    const pr = cur.getBoundingClientRect();
+                    if (pr.height > 24 && pr.height < 180 && (cur.innerText || '').length < 220) {
+                        row = cur;
+                    }
+                    cur = cur.parentElement;
+                }
+
+                const key = href || `${txt.slice(0, 40)}@${Math.round((r.top + window.scrollY) / 25)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                const mNum = txt.match(/^(\d{1,2})\b/);
+                const num = mNum ? parseInt(mNum[1], 10) : 99;
+                const isReview = /(مراجعة الفهم|اختبار|تحدي|exam|review)/.test(low);
+
+                lid++;
+                el.setAttribute('data-les-id', String(lid));
+                out.push({
+                    lid, num, href, txt: txt.slice(0, 85),
+                    isReview,
+                    done: isDoneEl(el) || isDoneEl(row),
+                    absY: Math.round(r.top + (window.scrollY || 0))
+                });
+            }
+            return out;
+        }""")
+    except Exception:
+        lessons = []
+
+    done_cnt = 0
+    unsolved = []
+    for ls in lessons:
+        lkey = ls["href"] or f"{cur_url}::{ls['txt']}"
+        if ls["done"] or lkey in finished_lessons:
+            done_cnt += 1
+            continue
+        # تجاهل زر "ابدأ" العام إن وجدت دروس حقيقية غير مكتملة
+        if ls["txt"].strip() == "ابدأ" and any(x["txt"].strip() != "ابدأ" for x in lessons):
+            continue
+        unsolved.append(ls)
+
+    # ترتيب الدروس العادية أولاً قبل "مراجعة الفهم"
+    unsolved.sort(key=lambda x: (1 if x["isReview"] else 0, x["num"], x["absY"]))
+    log(f"[الفصل {cur_lvl or '?'}] دروس مكتملة (تخطي): {done_cnt} | غير مكتملة: {[x['txt'][:28] for x in unsolved[:6]]}")
+
+    if not unsolved:
+        if cur_lvl:
+            completed_chapters.add(cur_lvl)
+        completed_chapters.add(cur_url)
+        log(f"[الفصل {cur_lvl or '?'}] كل الدروس مكتملة — الانتقال للفصل التالي غير المحلول.")
+        if course_home_url:
+            await page.goto(course_home_url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(1200)
+            return True
+        return False
+
+    chosen = unsolved[0]
+    old_url = page.url
+    log(f"[تخطي المكتمل] فتح أول درس غير محلول: {chosen['txt'][:60]}")
+
+    if chosen["href"]:
+        full_href = urljoin(old_url, chosen["href"])
+        await page.goto(full_href, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1200)
+        return True
+
+    loc = page.locator(f"[data-les-id='{chosen['lid']}']").first
+    try:
+        await loc.scroll_into_view_if_needed(timeout=2500)
+        await loc.click(timeout=3000)
+        await smart_wait(page, old_url, max_ms=2500)
+        return True
+    except Exception:
+        try:
+            await loc.click(force=True, timeout=2000)
+            await smart_wait(page, old_url, max_ms=2500)
+            return True
+        except Exception:
+            return False
+
+
+# ===================== 3) محرك الحل والتقدم داخل الدرس الفعلي =====================
+
+FORBIDDEN_LESSON_BTNS = (
+    "خروج", "تسجيل الخروج", "logout", "رجوع", "back", "إلغاء", "cancel",
+    "الصفحة الرئيسية", "العودة إلى قائمة الفصول", "إعادة تشغيل المثال",
+    "أعد المحاولة", "مثال: النتيجة", "وحدة النتائج", "التلميح", "إذا لم تفهم",
+    "هذا صعب قليلا", "هذا صعب قليلاً", "لقد نسيت تماما", "لقد نسيت تماماً",
+    "أعلى", "الأعلى", "إلى الأعلى", "perfect", "clear",
+)
+
+
+async def handle_qureo_active_lesson(
+    page, active_bank: list, bank_tag: str,
+    tried_per_editor: dict, solved_editors: set, clicked_y_btns: set,
+    finished_lessons: set, course_home_url: str, logged_lessons: set,
+) -> bool:
+    cur_url = page.url
+    try:
+        full_text = await page.inner_text("body")
+    except Exception:
+        full_text = ""
+
+    cur_lvl = detect_level_num(full_text[:1500], cur_url)
+    cur_les = detect_lesson_num(full_text[:1500], cur_url)
+
+    # 1) فحص محررات الأكواد القابلة للكتابة وحقن الحل المحلي فوراً
+    editors = await find_editable_code_editors(page)
+    if cur_url not in logged_lessons:
+        logged_lessons.add(cur_url)
+        log(f"[داخل الدرس] الفصل {cur_lvl} - الدرس {cur_les} | محررات قابلة للحل: {len(editors)}")
+
+    for ed in editors:
+        ed_key = (cur_url, ed["sel"], ed["idx"], round(ed["absY"] / 140))
+        if ed_key in solved_editors:
+            continue
+        tried_ids = tried_per_editor.setdefault(ed_key, set())
+        if len(tried_ids) >= 4:
+            solved_editors.add(ed_key)
+            continue
+
+        match = find_local_code_solution(active_bank, ed["nearPrompt"], full_text, cur_url, tried_ids)
+        if match:
+            tried_ids.add(match["id"])
+            log(f"[{bank_tag}] حقن حل الفصل {match['level']} - الدرس {match['lesson']} في المحرر وتشغيله.")
+            old_url = page.url
+            await inject_code_and_submit(page, ed, match["code"], bank_tag)
+            if page.url != old_url:
+                solved_editors.add(ed_key)
+                return True
+            try:
+                after_txt = await page.inner_text("body")
+            except Exception:
+                after_txt = ""
+            if any(ok_w in after_txt for ok_w in ("إجابة صحيحة", "أحسنت", "ممتاز", "PERFECT", "الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي")):
+                solved_editors.add(ed_key)
+            return True
+
+    # 2) فحص جميع الأزرار الفعالة داخل الدرس بترتيب الأولوية (مع التدرج من أعلى لأسفل حسب الموقع العمودي)
+    try:
+        btns = await page.evaluate(r"""() => {
+            const els = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"], div, span'));
+            const out = [];
+            const seen = new Set();
+            let bid = 6000;
+            for (const el of els) {
+                const tag = el.tagName.toLowerCase();
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.6) continue;
+                if (st.pointerEvents === 'none') continue;
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                if (cls.includes('disabled') && !cls.includes('not-disabled')) continue;
+                const isAct = (tag === 'button' || tag === 'a' || tag === 'input' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
+                if (!isAct) continue;
+
+                const r = el.getBoundingClientRect();
+                if (r.width < 18 || r.height < 18 || r.width > 500 || r.height > 110) continue;
+                const txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+                const href = el.getAttribute('href') || '';
+                if (!txt || txt.length > 65) continue;
+
+                const absY = Math.round(r.top + (window.scrollY || 0));
+                const key = `${txt}@${Math.round(absY / 30)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                bid++;
+                el.setAttribute('data-lb-id', String(bid));
+                out.push({bid, txt, href, absY});
+            }
+            return out;
+        }""")
+    except Exception:
+        btns = []
+
+    best = None
+    best_rank = (0, 0)  # (priority, absY)
+
+    for b in btns:
+        txt = b["txt"].strip()
+        low = f"{txt} {b['href']}".lower()
+        t_low = txt.lower()
+        if any(bad in low for bad in FORBIDDEN_LESSON_BTNS):
+            continue
+        if "/course/" in low or "/qureo" in low or t_low in ("javascript", "python", "java"):
+            continue
+
+        y_bucket = round(b["absY"] / 70)
+        click_sig = (cur_url, txt, y_bucket)
+        if click_sig in clicked_y_btns:
+            continue
+
+        prio = 0
+        if any(k in low for k in ("الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي", "الفصل التالي", "السؤال التالي", "إكمال الدرس", "إنهاء الدرس", "next lesson")):
+            prio = 500
+        elif t_low in ("تم", "إكمال", "اكمال", "تحقق", "تأكيد", "إرسال", "التحقق من الإجابة", "فحص الإجابة", "submit", "check", "done"):
+            prio = 400
+        elif "بالطبع" in txt or t_low in ("موافق", "فهمت", "حسناً", "حسنا", "نعم", "ok"):
+            prio = 320
+        elif t_low in ("التالي", "متابعة", "المتابعة", "استمرار", "تخطي", "next", "continue"):
+            prio = 260
+        elif "تشغيل الكود" in txt:
+            prio = 210
+
+        if prio > 0:
+            # نختار أعلى أولوية، وعند التساوي نختار الزر الأسفل في الصفحة (أحدث خطوة ظهرت في الحوار)
+            rank = (prio, b["absY"])
+            if rank > best_rank:
+                best_rank = rank
+                best = (b, click_sig)
+
+    if best:
+        b, click_sig = best
+        clicked_y_btns.add(click_sig)
+        old_url = page.url
+        log(f"[تقدم الدرس] الضغط على: {b['txt']}")
+        loc = page.locator(f"[data-lb-id='{b['bid']}']").first
+        try:
+            await loc.scroll_into_view_if_needed(timeout=2000)
+            await loc.click(timeout=2500)
+        except Exception:
+            try:
+                await loc.click(force=True, timeout=2000)
+            except Exception:
+                pass
+        await smart_wait(page, old_url, max_ms=1600)
+        return True
+
+    # 3) إذا انتهت كل الأزرار والمحررات في الدرس الحالي: نعلمه كمنتهٍ ونعود لصفحة الفصل لفتح الدرس التالي غير المكتمل
+    finished_lessons.add(cur_url)
+    m_ch = re.search(r"(https://[^/]+/chapter/\d+)", cur_url)
+    back_url = m_ch.group(1) if m_ch else course_home_url
+    log(f"[انتهاء خطوات الدرس] الانتقال للتحقق من الدرس التالي غير المكتمل في الفصل {cur_lvl}...")
+    if back_url:
+        await page.goto(back_url, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1200)
+        return True
+    return False
+
+
+# ===================== 4) محرك الثقافة المالية (مع تخطي المكتمل) =====================
+
+async def handle_finance_platform(page, bank: list, tried_clicks: set, nav_clicks: dict) -> bool:
+    cur_url = page.url
+    try:
+        page_text = await page.inner_text("body")
+    except Exception:
+        page_text = ""
+
+    # 1) شاشة النقاط المهمة (Checkboxes)
     try:
         unchecked = page.locator("input[type='checkbox']:not(:checked)")
         ucnt = await unchecked.count()
@@ -302,686 +890,135 @@ async def try_solve_local_finance(page, bank: list, page_text: str, cur_url: str
                     except Exception:
                         pass
             if checked_any:
-                log(f"[بنك الثقافة المالية] تم تحديد {ucnt} نقطة مراجعة تلقائياً.")
-                await page.wait_for_timeout(600)
-                await try_click_confirm_or_next(page)
+                log(f"[بنك الثقافة المالية] تم تحديد {ucnt} نقطة مراجعة.")
+                await click_nearest_action_button(page, page.main_frame, ("راجعت كل حاجة", "إكمال", "اكمال", "التالي", "تأكيد"), ("خروج", "رجوع"), -1, "بنك الثقافة المالية")
                 return True
     except Exception:
         pass
 
-    if not bank:
-        return False
-
-    try:
-        options = await page.evaluate(r"""() => {
-            const sels = 'label, button, [role="radio"], [role="option"], [role="button"], li, div';
-            const nodes = Array.from(document.querySelectorAll(sels));
-            const out = [];
-            const seen = new Set();
-            let bid = 5000;
-            for (const el of nodes) {
-                const tag = el.tagName.toLowerCase();
-                const st = window.getComputedStyle(el);
-                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.35) continue;
-                const isInteractive = (
-                    tag === 'label' || tag === 'button' ||
-                    el.getAttribute('role') === 'radio' || el.getAttribute('role') === 'option' ||
-                    st.cursor === 'pointer' || !!el.querySelector('input[type="radio"]')
-                );
-                if (!isInteractive) continue;
-                const r = el.getBoundingClientRect();
-                if (r.width < 40 || r.height < 18 || r.height > 240) continue;
-                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                if (txt.length < 3 || txt.length > 340) continue;
-                const key = `${txt.slice(0, 45)}@${Math.round((r.top + window.scrollY) / 20)}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                bid++;
-                el.setAttribute('data-fin-id', String(bid));
-                out.push({txt, bid});
-            }
-            return out;
-        }""")
-    except Exception:
-        options = []
-
-    if not options:
-        return False
-
-    skip_opt = ("التالي", "السابق", "رجوع", "خروج", "تسجيل الخروج", "الصفحة الرئيسية", "إكمال", "راجعت", "next", "back", "logout", "أعلى")
-    cand_opts = [o for o in options if not any(sk == norm_ar(o["txt"]) or (sk in o["txt"].lower() and len(o["txt"]) < 18) for sk in skip_opt)]
-    if not cand_opts:
-        return False
-
-    cur_lvl = detect_level_num(page_text, cur_url)
-    page_norm = norm_ar(page_text[:2800])
-    page_tokens = tokenize(page_norm)
-
-    best_pair = None
-    best_score = 0.0
-
-    for item in bank:
-        ans_txt = item.get("answer", "")
-        q_txt = item.get("question", "")
-        if not ans_txt:
-            continue
-        q_tokens = tokenize(q_txt)
-        q_sim = (len(page_tokens & q_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
-        lvl_bonus = 12.0 if (cur_lvl and item.get("level") == cur_lvl) else 0.0
-
-        for opt in cand_opts:
-            opt_key = (cur_url, hashlib.md5(page_norm[:300].encode()).hexdigest()[:8], opt["txt"][:45])
-            if opt_key in tried_clicks:
-                continue
-            a_sim = text_similarity(opt["txt"], ans_txt)
-            if a_sim < 0.45:
-                continue
-            total = (a_sim * 85.0) + (q_sim * 35.0) + lvl_bonus
-            if total > best_score:
-                best_score = total
-                best_pair = (item, opt, opt_key, a_sim)
-
-    if best_pair and best_score >= 56.0:
-        item, opt, opt_key, a_sim = best_pair
-        tried_clicks.add(opt_key)
-        log(f"[بنك الثقافة المالية] مطابقة ({int(a_sim*100)}%) | اختيار: {opt['txt'][:75]}")
-        loc = page.locator(f"[data-fin-id='{opt['bid']}']").first
-        await loc.scroll_into_view_if_needed(timeout=2000)
-        await loc.click(timeout=2500)
-        await page.wait_for_timeout(700)
-        await try_click_confirm_or_next(page)
-        return True
-
-    return False
-
-
-# ===================== كاشف وحقن محررات الأكواد (Monaco / Ace / CodeMirror) =====================
-
-async def find_code_editors(page):
-    frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
-    results = []
-    for frame in frames:
+    # 2) مطابقة أسئلة الاختيار من متعدد من قاعدة الـ 650 إجابة
+    if bank:
         try:
-            info = await frame.evaluate(r"""() => {
-                const sels = [
-                    '.monaco-editor', '.ace_editor', '.cm-editor', '.CodeMirror',
-                    '.cm-content', 'textarea', '[contenteditable="true"]',
-                    '[contenteditable="plaintext-only"]', '[role="textbox"]'
-                ];
-                const found = [];
-                const seenRect = new Set();
-                for (const sel of sels) {
-                    const nodes = Array.from(document.querySelectorAll(sel));
-                    for (let idx = 0; idx < nodes.length; idx++) {
-                        const el = nodes[idx];
-                        const r = el.getBoundingClientRect();
-                        if (r.width < 80 || r.height < 32) continue;
-                        const st = window.getComputedStyle(el);
-                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.35) continue;
-
-                        const cls = (el.className || '').toString().toLowerCase();
-                        if (cls.includes('readonly') || cls.includes('read-only')) continue;
-                        if (el.hasAttribute('readonly') || el.hasAttribute('disabled') || el.getAttribute('aria-readonly') === 'true') continue;
-
-                        const ta = el.tagName.toLowerCase() === 'textarea' ? el : el.querySelector('textarea');
-                        if (ta && (ta.readOnly || ta.disabled || ta.getAttribute('aria-readonly') === 'true')) continue;
-
-                        const absY = Math.round(r.top + (window.scrollY || 0));
-                        const rkey = `${Math.round(r.left / 20)}@${Math.round(absY / 20)}`;
-                        if (seenRect.has(rkey)) continue;
-                        seenRect.add(rkey);
-
-                        const parentTxt = (el.parentElement ? el.parentElement.innerText : '') || '';
-                        const isExample = parentTxt.includes('إعادة تشغيل المثال');
-                        const existing = (el.value || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-
-                        found.push({
-                            sel, idx, isExample,
-                            existingLen: existing.length,
-                            absY
-                        });
-                    }
-                }
-                return found;
-            }""")
-            for item in info:
-                item["frame"] = frame
-                results.append(item)
-        except Exception:
-            continue
-    return results
-
-
-async def click_button_by_exact_or_keywords(page, frame, keywords: tuple, skip_keywords: tuple, tag_label: str) -> str:
-    target_frames = [frame, page.main_frame] if (frame and frame != page.main_frame) else [page.main_frame]
-    for tf in target_frames:
-        try:
-            btns = await tf.evaluate(r"""() => {
-                const els = Array.from(document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"], div, span'));
+            options = await page.evaluate(r"""() => {
+                const nodes = Array.from(document.querySelectorAll('label, button, [role="radio"], [role="option"], [role="button"], li, div'));
                 const out = [];
                 const seen = new Set();
-                let rid = 8000;
-                for (const el of els) {
+                let bid = 5000;
+                for (const el of nodes) {
                     const tag = el.tagName.toLowerCase();
                     const st = window.getComputedStyle(el);
                     if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.45) continue;
-                    if (st.pointerEvents === 'none') continue;
-                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-                    const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-                    if (cls.includes('disabled') && !cls.includes('not-disabled')) continue;
-
-                    const isAct = (tag === 'button' || tag === 'a' || tag === 'input' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
+                    const isAct = (tag === 'label' || tag === 'button' || el.getAttribute('role') === 'radio' || el.getAttribute('role') === 'option' || st.cursor === 'pointer' || !!el.querySelector('input[type="radio"]'));
                     if (!isAct) continue;
                     const r = el.getBoundingClientRect();
-                    if (r.width < 18 || r.height < 18 || r.width > 460 || r.height > 110) continue;
-                    const txt = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
-                    if (!txt || txt.length > 50) continue;
-                    const key = `${txt}@${Math.round((r.top + window.scrollY) / 20)}`;
+                    if (r.width < 40 || r.height < 18 || r.height > 240) continue;
+                    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (txt.length < 3 || txt.length > 340) continue;
+                    const key = `${txt.slice(0, 45)}@${Math.round((r.top + window.scrollY) / 20)}`;
                     if (seen.has(key)) continue;
                     seen.add(key);
-                    rid++;
-                    el.setAttribute('data-run-id', String(rid));
-                    out.push({txt, rid});
+                    bid++;
+                    el.setAttribute('data-fin-id', String(bid));
+                    out.push({txt, bid});
                 }
                 return out;
             }""")
         except Exception:
-            btns = []
+            options = []
 
-        for kw in keywords:
-            for b in btns:
-                low = b["txt"].lower()
-                if any(sk in low for sk in skip_keywords):
+        skip_opt = ("التالي", "السابق", "رجوع", "خروج", "تسجيل الخروج", "الصفحة الرئيسية", "إكمال", "راجعت", "next", "back", "logout", "أعلى")
+        cand_opts = [o for o in options if not any(sk == norm_ar(o["txt"]) or (sk in o["txt"].lower() and len(o["txt"]) < 18) for sk in skip_opt)]
+        if cand_opts:
+            cur_lvl = detect_level_num(page_text, cur_url)
+            page_norm = norm_ar(page_text[:2800])
+            page_tokens = tokenize(page_norm)
+            best_pair, best_score = None, 0.0
+
+            for item in bank:
+                ans_txt = item.get("answer", "")
+                if not ans_txt:
                     continue
-                if (len(kw) <= 3 and low == kw) or (len(kw) > 3 and kw in low):
-                    btn_loc = tf.locator(f"[data-run-id='{b['rid']}']").first
-                    old_url = page.url
-                    try:
-                        await btn_loc.scroll_into_view_if_needed(timeout=2000)
-                        await btn_loc.click(timeout=2500)
-                        log(f"[{tag_label}] الضغط على ({b['txt']}).")
-                        await smart_wait(page, old_url, max_ms=1600)
-                        return b["txt"]
-                    except Exception:
-                        try:
-                            await btn_loc.click(force=True, timeout=2000)
-                            log(f"[{tag_label}] الضغط على ({b['txt']}).")
-                            await smart_wait(page, old_url, max_ms=1600)
-                            return b["txt"]
-                        except Exception:
-                            pass
-    return ""
+                q_tokens = tokenize(item.get("question", ""))
+                q_sim = (len(page_tokens & q_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
+                lvl_bonus = 12.0 if (cur_lvl and item.get("level") == cur_lvl) else 0.0
+                for opt in cand_opts:
+                    opt_key = (cur_url, hashlib.md5(page_norm[:300].encode()).hexdigest()[:8], opt["txt"][:45])
+                    if opt_key in tried_clicks:
+                        continue
+                    a_sim = text_similarity(opt["txt"], ans_txt)
+                    if a_sim < 0.45:
+                        continue
+                    total = (a_sim * 85.0) + (q_sim * 35.0) + lvl_bonus
+                    if total > best_score:
+                        best_score = total
+                        best_pair = (opt, opt_key, a_sim)
 
-
-async def inject_code_and_submit(page, frame, editor_info: dict, code: str, tag_label: str = "بنك الأكواد"):
-    loc = frame.locator(editor_info["sel"]).nth(editor_info["idx"])
-    try:
-        await loc.scroll_into_view_if_needed(timeout=2500)
-    except Exception:
-        pass
-
-    pasted = False
-    try:
-        api_set = await frame.evaluate(
-            """({sel, idx, code}) => {
-                const nodes = Array.from(document.querySelectorAll(sel));
-                const el = nodes[idx];
-                if (!el) return false;
-                if (window.monaco && window.monaco.editor && typeof window.monaco.editor.getModels === 'function') {
-                    const models = window.monaco.editor.getModels();
-                    if (models && models.length > 0) {
-                        models[models.length - 1].setValue(code);
-                        return true;
-                    }
-                }
-                if (window.ace && typeof window.ace.edit === 'function' && (el.classList.contains('ace_editor') || el.env)) {
-                    try {
-                        const ed = el.env && el.env.editor ? el.env.editor : window.ace.edit(el);
-                        ed.setValue(code, 1);
-                        return true;
-                    } catch (e) {}
-                }
-                if (el.CodeMirror && typeof el.CodeMirror.setValue === 'function') {
-                    el.CodeMirror.setValue(code);
-                    return true;
-                }
-                if (el.tagName && el.tagName.toLowerCase() === 'textarea') {
-                    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-                    setter.call(el, code);
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    return true;
-                }
-                return false;
-            }""",
-            {"sel": editor_info["sel"], "idx": editor_info["idx"], "code": code},
-        )
-        if api_set:
-            pasted = True
-    except Exception:
-        pass
-
-    if not pasted:
-        await loc.click(timeout=3000)
-        await page.wait_for_timeout(200)
-        await page.keyboard.press("Control+A")
-        await page.keyboard.press("Backspace")
-        await page.wait_for_timeout(120)
-        try:
-            await page.evaluate("async (text) => { await navigator.clipboard.writeText(text); }", code)
-            await page.keyboard.press("Control+V")
-            await page.wait_for_timeout(250)
-            pasted = True
-        except Exception:
-            await page.keyboard.insert_text(code)
-
-    await page.wait_for_timeout(350)
-
-    # 1) تشغيل الكود أولاً
-    skip_kw = ("مثال", "إعادة", "أعد", "reset", "example", "تلميح", "hint", "أعلى")
-    await click_button_by_exact_or_keywords(
-        page, frame,
-        ("تشغيل الكود", "تشغيل", "run code", "run"),
-        skip_kw, tag_label,
-    )
-    # 2) تسليم/فحص الإجابة بزر "تم" أو "تحقق"
-    await click_button_by_exact_or_keywords(
-        page, frame,
-        ("تم", "التحقق من الإجابة", "تحقق من الإجابة", "فحص الإجابة", "إرسال الإجابة", "تأكيد الإجابة", "تحقق", "إرسال", "تأكيد", "submit", "check"),
-        skip_kw, tag_label,
-    )
-    # 3) الانتقال الفوري للدرس التالي إن فُتح
-    await click_button_by_exact_or_keywords(
-        page, frame,
-        ("الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي", "السؤال التالي", "الفصل التالي", "next lesson"),
-        skip_kw, tag_label,
-    )
-    return True
-
-
-async def try_click_confirm_or_next(page):
-    skip_kw = ("مثال", "إعادة", "أعد", "تلميح", "أعلى", "قائمة الفصول")
-    res = await click_button_by_exact_or_keywords(
-        page, page.main_frame,
-        (
-            "الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي", "الدرس التالي",
-            "السؤال التالي", "راجعت كل حاجة", "إكمال", "اكمال", "تم",
-            "تحقق", "تأكيد", "إرسال", "التالي", "متابعة", "submit", "next", "continue",
-        ),
-        skip_kw, "انتقال سريع",
-    )
-    return bool(res)
-
-
-# ===================== التصفح السريع والذكي داخل QUREO و SPRIX =====================
-
-FORBIDDEN_NAV = (
-    "خروج", "تسجيل الخروج", "logout", "sign out", "log out",
-    "tofas", "توفاس", "sprix portal", "رجوع", "back", "إلغاء", "cancel",
-    "privacy", "terms", "الخصوصية", "الشروط", "تغيير اللغة", "language",
-    "نسيت كلمة", "forgot", "إنشاء حساب", "register", "sign up",
-    "all rights reserved", "الصفحة الرئيسية", "إعادة تشغيل المثال",
-    "إذا لم تفهم", "انظر إلى التلميح", "التلميح", "hint", "contact us",
-    "العودة إلى اختيار البوابة", "أعلى", "الأعلى", "إلى الأعلى", "scroll to top", "back to top",
-    "أعد المحاولة", "مثال: النتيجة", "وحدة النتائج", "هذا صعب قليلا", "هذا صعب قليلاً",
-    "لقد نسيت تماما", "لقد نسيت تماماً", "العودة إلى قائمة الفصول",
-)
-
-
-async def click_bot_item(frame, page, item: dict) -> bool:
-    bid = item.get("bid")
-    try:
-        loc = frame.locator(f"[data-bot-id='{bid}']").first
-        if await loc.count() > 0:
-            await loc.scroll_into_view_if_needed(timeout=2500)
-            await page.wait_for_timeout(150)
-            try:
+            if best_pair and best_score >= 56.0:
+                opt, opt_key, a_sim = best_pair
+                tried_clicks.add(opt_key)
+                log(f"[بنك الثقافة المالية] مطابقة ({int(a_sim*100)}%) | اختيار: {opt['txt'][:75]}")
+                loc = page.locator(f"[data-fin-id='{opt['bid']}']").first
+                await loc.scroll_into_view_if_needed(timeout=2000)
                 await loc.click(timeout=2500)
+                await page.wait_for_timeout(600)
+                await click_nearest_action_button(page, page.main_frame, ("تحقق", "تأكيد", "إرسال", "التالي", "إكمال", "راجعت كل حاجة", "next", "submit"), ("خروج", "رجوع"), -1, "بنك الثقافة المالية")
                 return True
-            except Exception:
-                await loc.click(force=True, timeout=2000)
-                return True
-    except Exception:
-        pass
-    return False
 
-
-async def try_advance_qureo_step_bar(page, cur_url: str, cur_lesson: int, nav_clicks: dict) -> bool:
-    next_num = str(cur_lesson + 1) if cur_lesson > 0 else "2"
+    # 3) التصفح داخل الثقافة المالية مع تخطي الدروس المكتملة (100% / مكتمل / completed)
     try:
-        steps = await page.evaluate(r"""() => {
-            const els = Array.from(document.querySelectorAll('a, button, li, div, span'));
+        nav_items = await page.evaluate(r"""() => {
+            const els = Array.from(document.querySelectorAll('a, button, [role="button"], li, div'));
             const out = [];
             const seen = new Set();
-            let sid = 9100;
+            let nid = 4000;
             for (const el of els) {
-                const st = window.getComputedStyle(el);
-                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.45) continue;
-                const r = el.getBoundingClientRect();
-                const absY = Math.round(r.top + (window.scrollY || 0));
-                if (absY > 360 || r.width < 12 || r.height < 12 || r.width > 260) continue;
                 const tag = el.tagName.toLowerCase();
-                const isClickable = (tag === 'a' || tag === 'button' || st.cursor === 'pointer' || el.getAttribute('role') === 'button');
-                if (!isClickable) continue;
-                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                const href = el.getAttribute('href') || '';
-                if (!txt && !href) continue;
-                if (txt.length > 35) continue;
-                const key = `${txt}@${Math.round(r.left / 12)}`;
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.5) continue;
+                const isAct = (tag === 'a' || tag === 'button' || el.getAttribute('role') === 'button' || st.cursor === 'pointer');
+                if (!isAct) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 24 || r.height < 20 || r.height > 200) continue;
+                const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                if (!txt || txt.length > 90) continue;
+                const up = txt.toUpperCase();
+                if (up.includes('100%') || up.includes('PERFECT') || up.includes('CLEAR') || up.includes('COMPLETED') || txt.includes('مكتمل')) continue;
+                const key = `${txt}@${Math.round((r.top + window.scrollY) / 25)}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
-                sid++;
-                el.setAttribute('data-step-id', String(sid));
-                out.push({txt, href, sid});
+                nid++;
+                el.setAttribute('data-fnav-id', String(nid));
+                out.push({nid, txt});
             }
             return out;
         }""")
     except Exception:
-        steps = []
+        nav_items = []
 
-    if not steps:
-        return False
-
-    chosen = None
-    for st_el in steps:
-        if st_el["txt"] == next_num:
-            chosen = st_el
-            break
-
-    if not chosen:
-        for st_el in steps:
-            low = f"{st_el['txt']} {st_el['href']}".lower()
-            if any(k in low for k in ("اختبار", "تحدي", "مراجعة الفهم", "exam", "challenge", "quiz")):
-                if nav_clicks.get((cur_url, f"step:{st_el['txt']}"), 0) == 0:
-                    chosen = st_el
-                    break
-
-    if chosen:
-        key = (cur_url, f"step:{chosen['txt']}")
-        if nav_clicks.get(key, 0) >= 1:
-            return False
-        nav_clicks[key] = 1
-        old_url = page.url
-        log(f"[انتقال سريع] فتح الخطوة ({chosen['txt']}) في شريط الفصل.")
-        try:
-            await page.evaluate("window.scrollTo(0, 0)")
-            await page.wait_for_timeout(180)
-            loc = page.locator(f"[data-step-id='{chosen['sid']}']").first
-            await loc.click(timeout=2500)
-            await smart_wait(page, old_url, max_ms=2000)
-            return True
-        except Exception:
-            try:
-                loc = page.locator(f"[data-step-id='{chosen['sid']}']").first
-                await loc.click(force=True, timeout=2000)
-                await smart_wait(page, old_url, max_ms=2000)
+    for kw in ("راجعت كل حاجة", "إكمال", "اكمال", "الثقافة المالية", "الثقافه الماليه", "بدء التعلم", "ابدأ التعلم", "ابدأ الاختبار", "ابدأ الآن", "ابدأ", "التالي", "متابعة", "المستوى", "المستوي", "الوحدة", "الدرس", "next", "start", "continue"):
+        for it in nav_items:
+            low = it["txt"].lower()
+            if any(b in low for b in ("خروج", "رجوع", "السابق", "إلغاء", "logout", "back")):
+                continue
+            key = (cur_url, it["txt"])
+            if nav_clicks.get(key, 0) >= 2:
+                continue
+            if kw in low:
+                nav_clicks[key] = nav_clicks.get(key, 0) + 1
+                old_url = page.url
+                log(f"[الثقافة المالية] الضغط على: {it['txt'][:65]}")
+                loc = page.locator(f"[data-fnav-id='{it['nid']}']").first
+                try:
+                    await loc.scroll_into_view_if_needed(timeout=2000)
+                    await loc.click(timeout=2500)
+                except Exception:
+                    await loc.click(force=True, timeout=2000)
+                await smart_wait(page, old_url, max_ms=1800)
                 return True
-            except Exception:
-                return False
-
     return False
 
 
-async def try_local_navigate(
-    page, context, language: str, nav_clicks: dict, logged_screens: set,
-    demo_ran_urls: set,
-):
-    cur_url = page.url
-    in_lesson = any(seg in cur_url for seg in ("/chapter/", "/lecture/", "/exam/", "/challenge/", "/question/"))
-    in_course_home = ("/course/" in cur_url and not in_lesson)
-    in_portal = ("me-portal.qureo.education" in cur_url and "login" not in cur_url)
-
-    # 1) بوابة QUREO الرئيسية: دخول مباشر لبطاقة Python أو JavaScript
-    if in_portal and language in ("python", "javascript"):
-        target_course = "Python" if language == "python" else "JavaScript"
-        portal_key = (cur_url, f"course:{target_course}")
-        if nav_clicks.get(portal_key, 0) < 2:
-            try:
-                loc = page.get_by_text(target_course, exact=True).first
-                if await loc.count() == 0:
-                    loc = page.get_by_text(target_course, exact=False).first
-                if await loc.count() > 0 and await loc.is_visible(timeout=2000):
-                    nav_clicks[portal_key] = nav_clicks.get(portal_key, 0) + 1
-                    pages_before = len(context.pages)
-                    old_url = page.url
-                    log(f"[بوابة QUREO] الدخول مباشرة إلى منهج: {target_course}")
-                    try:
-                        await loc.click(timeout=3000)
-                    except Exception:
-                        box = await loc.bounding_box()
-                        if box:
-                            await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                    await smart_wait(page, old_url, max_ms=3500)
-
-                    if len(context.pages) > pages_before:
-                        new_page = context.pages[-1]
-                        try:
-                            await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
-                        except Exception:
-                            pass
-                        await new_page.wait_for_timeout(1500)
-                        log(f"[بوابة QUREO] تم فتح {target_course}: {new_page.url}")
-                        return True, new_page
-                    return True, page
-            except Exception as e:
-                log(f"[بوابة QUREO] تعذر الضغط المباشر على {target_course}: {str(e)[:80]}")
-
-    # 2) فحص العناصر الفعالة فقط (مع استبعاد الأزرار المعطّلة والعائمة والفصول المكتملة PERFECT)
-    frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
-    all_items = []
-    for f_idx, frame in enumerate(frames):
-        try:
-            f_items = await frame.evaluate(
-                r"""(fIdx) => {
-                    const all = Array.from(document.querySelectorAll('a, button, input[type="button"], input[type="submit"], [role="button"], [onclick], div, li, span, p'));
-                    const out = [];
-                    const seen = new Set();
-                    let bid = fIdx * 10000;
-
-                    const isFixedAncestor = (node) => {
-                        let cur = node, depth = 0;
-                        while (cur && cur.nodeType === 1 && depth < 5) {
-                            const pos = window.getComputedStyle(cur).position;
-                            if (pos === 'fixed' || pos === 'sticky') return true;
-                            cur = cur.parentElement;
-                            depth++;
-                        }
-                        return false;
-                    };
-
-                    const isInsidePerfectCard = (node) => {
-                        let cur = node, depth = 0;
-                        while (cur && cur.nodeType === 1 && depth < 5) {
-                            const r = cur.getBoundingClientRect();
-                            if (r.height > 450) break;
-                            const t = (cur.innerText || '').toUpperCase();
-                            if (t.includes('PERFECT') && t.length < 350) return true;
-                            cur = cur.parentElement;
-                            depth++;
-                        }
-                        return false;
-                    };
-
-                    for (const el of all) {
-                        const tag = el.tagName.toLowerCase();
-                        const isNative = (tag === 'a' || tag === 'button' || tag === 'input' || el.getAttribute('role') === 'button' || el.hasAttribute('onclick'));
-                        const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) < 0.45) continue;
-                        if (style.pointerEvents === 'none') continue;
-                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-                        const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-                        if (cls.includes('disabled') && !cls.includes('not-disabled')) continue;
-
-                        const isPointer = (style.cursor === 'pointer');
-                        if (!isNative && !isPointer) continue;
-
-                        const r = el.getBoundingClientRect();
-                        if (r.width < 14 || r.height < 14) continue;
-                        if (r.width > 950 && r.height > 450) continue;
-
-                        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
-                        const href = el.getAttribute('href') || '';
-                        if (!txt && !href) continue;
-                        if (txt.length > 95) continue;
-
-                        const absY = Math.round(r.top + (window.scrollY || 0) + r.height / 2);
-                        const cx = Math.round(r.left + r.width / 2);
-                        const label = txt || href;
-                        const dedup = `${label.slice(0, 45)}@${Math.round(cx / 18)}@${Math.round(absY / 18)}`;
-                        if (seen.has(dedup)) continue;
-                        seen.add(dedup);
-
-                        bid++;
-                        el.setAttribute('data-bot-id', String(bid));
-                        out.push({
-                            bid, tag, txt: txt.slice(0, 90), href: href.slice(0, 180),
-                            cls: cls.slice(0, 70),
-                            fixed: isFixedAncestor(el),
-                            isPerfect: isInsidePerfectCard(el),
-                            label: label.slice(0, 90),
-                            x: cx, y: absY
-                        });
-                    }
-                    return out;
-                }""",
-                f_idx + 1,
-            )
-            for it in f_items:
-                it["frame"] = frame
-                all_items.append(it)
-        except Exception:
-            continue
-
-    try:
-        full_body = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()
-    except Exception:
-        full_body = ""
-
-    lvl_d = detect_level_num(full_body[:1200], cur_url)
-    les_d = detect_lesson_num(full_body[:1200], cur_url)
-
-    if cur_url not in logged_screens:
-        logged_screens.add(cur_url)
-        shown = [
-            it["txt"] or it["href"] for it in all_items
-            if not any(h in (it["txt"] + it["href"]).lower() for h in ("qureo", "الصفحة الرئيسية", "إعادة تشغيل المثال", "أعلى"))
-        ][:16]
-        log(f"[تشخيص] {cur_url} | فصل:{lvl_d} درس:{les_d} | أزرار فعّالة: {shown}")
-
-    best = None
-    best_score = 0
-
-    for it in all_items:
-        txt = it["txt"].strip()
-        href = it["href"].strip()
-        low = f"{txt} {href}".lower()
-        t_low = txt.lower()
-
-        if any(bad in low for bad in FORBIDDEN_NAV):
-            continue
-        if href in ("/", "/QUREO", "/qureo") or "/qureo" in href.lower():
-            continue
-        if (in_lesson or in_course_home) and "/course/" in href.lower():
-            continue
-        if in_lesson and (
-            "[الفصل" in txt
-            or (txt.isdigit() and len(txt) > 2)
-            or t_low in ("javascript", "python", "java", "css", "html")
-        ):
-            continue
-        if it.get("fixed") and not any(k in low for k in ("الانتقال إلى الدرس التالي", "الدرس التالي", "التالي", "تم", "تشغيل", "تحقق", "إرسال", "إكمال", "next")):
-            continue
-
-        key = (cur_url, it["label"])
-        max_allowed = 1 if (t_low in ("بالطبع!", "تشغيل الكود", "التالي", "تم")) else 2
-        if nav_clicks.get(key, 0) >= max_allowed:
-            continue
-
-        score = 0
-
-        if language == "finance":
-            if any(k in low for k in (
-                "راجعت كل حاجة", "إكمال", "اكمال", "الانتقال إلى الدرس التالي", "الدرس التالي",
-                "الثقافة المالية", "الثقافه الماليه", "financial literacy",
-                "بدء التعلم", "ابدأ التعلم", "ابدأ الاختبار", "ابدأ الآن", "ابدأ", "بدء",
-                "التالي", "متابعة", "استمرار", "استكمال", "start", "continue", "next", "resume", "ok", "موافق",
-            )):
-                score += 140
-            elif any(k in low for k in ("المستوى", "المستوي", "الوحدة", "الدرس", "level", "unit", "lesson")):
-                score += 90
-
-        elif in_lesson:
-            # أولوية قصوى: أزرار الانتقال المباشر للدرس/الفصل التالي (تتقدم فوراً على زر "التالي" العادي)
-            if any(k in low for k in (
-                "الانتقال إلى الدرس التالي", "الانتقال إلى الفصل التالي",
-                "الدرس التالي", "السؤال التالي", "التحدي التالي", "التمرين التالي", "الفصل التالي",
-                "إكمال الدرس", "اكمال الدرس", "إنهاء الدرس", "انهاء الدرس",
-                "next lesson", "next chapter",
-            )):
-                score += 220
-            # أولوية ثانية: زر التسليم/الإنهاء "تم" وزر التفاعل "بالطبع!"
-            elif t_low in ("تم", "إكمال", "اكمال", "تأكيد", "تحقق", "إرسال", "موافق", "حسناً", "حسنا", "فهمت", "done", "complete", "submit"):
-                score += 180
-            elif "بالطبع" in txt:
-                score += 165
-            # أولوية ثالثة: تشغيل الكود التفاعلي في دروس الشرح (مرة واحدة)
-            elif "تشغيل الكود" in txt and cur_url not in demo_ran_urls:
-                score += 150
-            # أولوية رابعة: أزرار بدء التحدي أو الاختبار
-            elif any(k in low for k in ("ابدأ السؤال", "ابدأ التحدي", "ابدأ التمرين", "ابدأ الاختبار", "لنحاول", "لنجرب", "مراجعة الفهم")):
-                score += 145
-            # أولوية خامسة: زر "التالي" العام (فقط بعد الأولويات الأعلى)
-            elif t_low in ("التالي", "متابعة", "المتابعة", "استمرار", "تخطي", "next", "continue", "skip", "ok"):
-                score += 115
-            elif any(p in href.lower() for p in ("/lecture/", "/exam/", "/challenge/", "/exercise/", "/practice/", "/question/")):
-                if href not in cur_url:
-                    score += 100
-
-        else:
-            # داخل صفحة الدورة الرئيسية (/course/...)
-            if any(k in low for k in ("بدء التعلم", "ابدأ التعلم", "متابعة التعلم", "استكمال", "استئناف", "start learning", "resume")):
-                score += 220
-            elif it.get("isPerfect"):
-                # تجاهل الفصول المكتملة PERFECT تماماً!
-                continue
-            elif any(p in href.lower() for p in ("/chapter/", "/lecture/", "/exam/", "/challenge/")):
-                score += 150
-            elif any(k in low for k in ("مراجعة الفهم", "ابدأ الدرس", "الدرس", "المستوى", "الفصل", "ابدأ", "بدء", "start")):
-                score += 110
-
-        if score > best_score:
-            best_score = score
-            best = it
-
-    if best and best_score >= 90:
-        key = (cur_url, best["label"])
-        nav_clicks[key] = nav_clicks.get(key, 0) + 1
-        if "تشغيل الكود" in best["txt"]:
-            demo_ran_urls.add(cur_url)
-        pages_before = len(context.pages)
-        old_url = page.url
-        log(f"[تصفح سريع] الضغط على: {best['label']}")
-        await click_bot_item(best["frame"], page, best)
-        await smart_wait(page, old_url, max_ms=1800)
-
-        if len(context.pages) > pages_before:
-            new_page = context.pages[-1]
-            try:
-                await new_page.wait_for_load_state("domcontentloaded", timeout=12000)
-            except Exception:
-                pass
-            await new_page.wait_for_timeout(1200)
-            log(f"[تصفح سريع] الانتقال للتبويب الجديد: {new_page.url}")
-            return True, new_page
-        return True, page
-
-    # 3) إذا استنفدنا أزرار الدرس الحالية: الانتقال لشريط الخطوات العلوي (1 -> 2 -> 3 -> اختبار)
-    if in_lesson:
-        if await try_advance_qureo_step_bar(page, cur_url, les_d, nav_clicks):
-            return True, page
-
-    return False, page
-
+# ===================== تسجيل الدخول التلقائي =====================
 
 async def try_auto_login(page, username: str, password: str):
     username = (username or "").strip()
@@ -1012,14 +1049,9 @@ async def try_auto_login(page, username: str, password: str):
             cnt = await inputs.count()
             if cnt == 0:
                 continue
-
             pwd = frame.locator("input[type='password']").first
             has_pwd = (await pwd.count() > 0)
-
-            user_input = frame.locator(
-                "input[type='text'], input[type='email'], input[type='tel'], input[name*='id' i], input[name*='user' i], input[name*='login' i], input:not([type])"
-            ).first
-
+            user_input = frame.locator("input[type='text'], input[type='email'], input[type='tel'], input[name*='id' i], input[name*='user' i], input[name*='login' i], input:not([type])").first
             if await user_input.count() > 0:
                 await user_input.click()
                 await user_input.fill(username)
@@ -1052,68 +1084,49 @@ async def try_auto_login(page, username: str, password: str):
                 await page.keyboard.press("Enter")
 
             log("تم إرسال بيانات الدخول — انتظار فتح الحساب...")
-            for _ in range(12):
+            for _ in range(14):
                 await page.wait_for_timeout(800)
                 if "/login" not in page.url.lower():
                     log("تم تسجيل الدخول بنجاح.")
                     return
-
-            try:
-                err_txt = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
-                log(f"تنبيه: ما زالت الصفحة على /login | {err_txt}")
-            except Exception:
-                pass
             return
         except Exception:
             continue
 
 
-async def execute_action(page, decision: dict):
-    action = (decision.get("action") or "wait").lower()
-    target_text = (decision.get("target_text") or "").strip()
-    code_or_text = decision.get("code_or_text") or ""
-    submit_text = (decision.get("submit_text") or "").strip()
-
-    x_norm = int(decision.get("x_norm") or 500)
-    y_norm = int(decision.get("y_norm") or 500)
-    px = max(5, min(1275, int(x_norm * 1280 / 1000)))
-    py = max(5, min(795, int(y_norm * 800 / 1000)))
-
-    if action == "click":
-        clicked = False
-        if target_text:
+async def enter_qureo_portal_course(page, context, language: str):
+    target_course = "Python" if language == "python" else "JavaScript"
+    try:
+        loc = page.get_by_text(target_course, exact=True).first
+        if await loc.count() == 0:
+            loc = page.get_by_text(target_course, exact=False).first
+        if await loc.count() > 0 and await loc.is_visible(timeout=2500):
+            pages_before = len(context.pages)
+            old_url = page.url
+            log(f"[بوابة QUREO] الدخول مباشرة إلى منهج: {target_course}")
             try:
-                loc = page.get_by_text(target_text, exact=False).first
-                if await loc.is_visible(timeout=1500):
-                    await loc.scroll_into_view_if_needed(timeout=1500)
-                    await loc.click(timeout=2500)
-                    clicked = True
+                await loc.click(timeout=3000)
             except Exception:
-                pass
-        if not clicked:
-            await page.mouse.click(px, py)
-        await page.wait_for_timeout(1200)
-    elif action == "type_code":
-        await page.mouse.click(px, py)
-        await page.wait_for_timeout(200)
-        await page.keyboard.press("Control+A")
-        await page.keyboard.press("Backspace")
-        await page.keyboard.insert_text(code_or_text)
-        await page.wait_for_timeout(400)
-        if submit_text:
-            try:
-                btn = page.get_by_text(submit_text, exact=False).first
-                if await btn.is_visible(timeout=1500):
-                    await btn.click(timeout=2500)
-            except Exception:
-                pass
-        await page.wait_for_timeout(1500)
-    elif action == "scroll":
-        await page.mouse.wheel(0, 700)
-        await page.wait_for_timeout(800)
-    else:
-        await page.wait_for_timeout(1500)
+                box = await loc.bounding_box()
+                if box:
+                    await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            await smart_wait(page, old_url, max_ms=3500)
+            if len(context.pages) > pages_before:
+                new_page = context.pages[-1]
+                try:
+                    await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                await new_page.wait_for_timeout(1200)
+                log(f"[بوابة QUREO] تم فتح {target_course}: {new_page.url}")
+                return True, new_page
+            return True, page
+    except Exception as e:
+        log(f"[بوابة QUREO] تعذر فتح {target_course}: {str(e)[:80]}")
+    return False, page
 
+
+# ===================== المحرك الرئيسي الموحّد =====================
 
 async def run_automation(cfg: dict):
     STATE["running"] = True
@@ -1126,238 +1139,144 @@ async def run_automation(cfg: dict):
     if raw_lang in ("java", "javascript", "js"):
         language = "javascript"
         subject = "البرمجة — جافاسكريبت (JavaScript)"
-    elif raw_lang in ("finance", "financial", "مالية"):
-        language = "finance"
-        subject = "الثقافة المالية"
-    else:
-        language = "python"
-        subject = "البرمجة — بايثون (Python)"
-
-    solver_api = cfg.get("solver_api", "https://moosama-10.vercel.app/api/solve")
-    target_url = (
-        "https://egy.app.spx-learning-square.com/login"
-        if language == "finance"
-        else "https://me-portal.qureo.education/"
-    )
-
-    if language == "python":
-        active_bank = load_json_bank(PY_BANK_FILE)
-        bank_tag = "بنك بايثون"
-        course_home_url = "https://me-tp.qureo.education/course/python_short_ar"
-    elif language == "javascript":
         active_bank = load_json_bank(JS_BANK_FILE)
         bank_tag = "بنك جافاسكريبت"
         course_home_url = "https://me-tp.qureo.education/course/javascript_ar"
-    else:
+        target_url = "https://me-portal.qureo.education/"
+    elif raw_lang in ("finance", "financial", "مالية"):
+        language = "finance"
+        subject = "الثقافة المالية"
         active_bank = load_json_bank(FIN_BANK_FILE)
         bank_tag = "بنك الثقافة المالية"
         course_home_url = ""
+        target_url = "https://egy.app.spx-learning-square.com/login"
+    else:
+        language = "python"
+        subject = "البرمجة — بايثون (Python)"
+        active_bank = load_json_bank(PY_BANK_FILE)
+        bank_tag = "بنك بايثون"
+        course_home_url = "https://me-tp.qureo.education/course/python_short_ar"
+        target_url = "https://me-portal.qureo.education/"
 
-    log(f"{bank_tag}: تم تحميل {len(active_bank)} حل محلي جاهز (وضع سريع 100%).")
+    log(f"{bank_tag}: تم تحميل {len(active_bank)} حل محلي جاهز (تخطي المكتمل + وضع محلي 100%).")
     STATE["current_url"] = target_url
     STATE["phase"] = f"جاري فتح المنصة ({subject})..."
 
     browser = None
-    tried_per_screen = {}
+    completed_chapters = set()
+    finished_lessons = set()
+    tried_per_editor = {}
+    solved_editors = set()
+    clicked_y_btns = set()
+    logged_lessons = set()
     tried_finance_clicks = set()
-    nav_clicks = {}
-    logged_screens = set()
-    demo_ran_urls = set()
-    stalled_urls = {}
-    gemini_errors_total = 0
-    gemini_disabled = False
+    finance_nav_clicks = {}
     login_retries = 0
+    idle_streak = 0
 
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
             )
-            context = await browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                locale="ar-EG",
-            )
+            context = await browser.new_context(viewport={"width": 1280, "height": 800}, locale="ar-EG")
             try:
                 await context.grant_permissions(["clipboard-read", "clipboard-write"])
             except Exception:
                 pass
-
             page = await context.new_page()
 
             await page.goto(target_url, wait_until="domcontentloaded", timeout=40000)
             STATE["current_url"] = page.url
-            STATE["progress"] = 12
+            STATE["progress"] = 10
 
             await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
             if len(context.pages) > 1:
                 page = context.pages[-1]
             STATE["current_url"] = page.url
-            STATE["progress"] = 20
+            STATE["progress"] = 18
 
-            max_steps = 400
-            async with httpx.AsyncClient(timeout=25.0) as http_client:
-                for step in range(1, max_steps + 1):
-                    if STATE["stop_requested"]:
-                        log("تم إيقاف الجلسة بناءً على طلبك.")
-                        STATE["phase"] = "تم الإيقاف يدوياً"
-                        break
+            max_steps = 500
+            for step in range(1, max_steps + 1):
+                if STATE["stop_requested"]:
+                    log("تم إيقاف الجلسة بناءً على طلبك.")
+                    STATE["phase"] = "تم الإيقاف يدوياً"
+                    break
 
-                    if context.pages and context.pages[-1] != page:
-                        page = context.pages[-1]
+                if context.pages and context.pages[-1] != page:
+                    page = context.pages[-1]
 
-                    cur_url = page.url
-                    STATE["current_url"] = cur_url
-                    try:
-                        page_text = await page.inner_text("body")
-                    except Exception:
-                        page_text = ""
+                cur_url = page.url
+                STATE["current_url"] = cur_url
 
-                    # 0) صفحة الدخول
-                    if "/login" in cur_url.lower():
-                        if login_retries < 2:
-                            login_retries += 1
-                            STATE["phase"] = f"إعادة محاولة تسجيل الدخول ({login_retries}/2)..."
-                            await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
-                            continue
-                        else:
-                            log("توقفت محاولات الدخول على /login — راجع كود الطالب وكلمة المرور.")
-                            STATE["phase"] = "تعذر تسجيل الدخول — راجع البيانات"
-                            break
-
-                    # 1أ) حل فوري للثقافة المالية
-                    if language == "finance" and active_bank:
-                        solved_fin = await try_solve_local_finance(page, active_bank, page_text, cur_url, tried_finance_clicks)
-                        if solved_fin:
-                            STATE["phase"] = f"الخطوة {step}: حل فوري من بنك الثقافة المالية..."
-                            STATE["steps_done"] = step
-                            STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
-                            continue
-
-                    # 1ب) حل فوري للأكواد (بايثون / جافاسكريبت)
-                    if language in ("python", "javascript") and active_bank:
-                        editors = await find_code_editors(page)
-                        non_ex_editors = [e for e in editors if not e["isExample"]]
-                        if non_ex_editors:
-                            ed = non_ex_editors[-1]
-                            is_challenge_page = any(
-                                k in (cur_url.lower() + " " + page_text[:2000])
-                                for k in (
-                                    "/question/", "/challenge/", "/exam/", "/exercise/",
-                                    "تحقق من الإجابة", "اكتب الكود", "أكمل الكود", "السؤال", "اختبار", "التحدي", "مراجعة الفهم",
-                                )
-                            )
-                            is_prefilled_demo = ("/lecture/" in cur_url.lower() and ed["existingLen"] > 45 and not is_challenge_page)
-
-                            if is_prefilled_demo and cur_url not in demo_ran_urls:
-                                demo_ran_urls.add(cur_url)
-                                log("[درس شرح] تشغيل المثال الجاهز ثم المتابعة.")
-                                await click_button_by_exact_or_keywords(
-                                    page, ed["frame"], ("تشغيل الكود", "تشغيل", "run"), ("مثال", "إعادة", "أعد"), "مثال الشرح"
-                                )
-                                STATE["steps_done"] = step
-                                STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
-                                continue
-                            elif not is_prefilled_demo:
-                                sig = hashlib.md5(page_text[:700].encode("utf-8", "ignore")).hexdigest()[:10]
-                                screen_key = (cur_url, sig)
-                                tried_ids = tried_per_screen.setdefault(screen_key, set())
-                                if len(tried_ids) < 4:
-                                    match = find_local_code_solution(active_bank, page_text, cur_url, tried_ids)
-                                    if match:
-                                        tried_ids.add(match["id"])
-                                        STATE["phase"] = f"الخطوة {step}: حل فوري من {bank_tag} (الفصل {match['level']})..."
-                                        log(f"[{bank_tag}] حقن حل الفصل {match['level']} - الدرس {match['lesson']} وتسليمه.")
-                                        await inject_code_and_submit(page, ed["frame"], ed, match["code"], bank_tag)
-                                        STATE["steps_done"] = step
-                                        STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
-                                        continue
-
-                    # 2) تصفح سريع وذكي بدون استدعاء Gemini
-                    nav_done, page = await try_local_navigate(
-                        page, context, language, nav_clicks, logged_screens, demo_ran_urls
-                    )
-                    if nav_done:
-                        STATE["phase"] = f"الخطوة {step}: التنقل السريع وحل الدروس..."
-                        STATE["steps_done"] = step
-                        STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
+                # 0) إعادة محاولة الدخول إن بقيت الصفحة على /login
+                if "/login" in cur_url.lower():
+                    if login_retries < 2:
+                        login_retries += 1
+                        STATE["phase"] = f"إعادة محاولة تسجيل الدخول ({login_retries}/2)..."
+                        await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
                         continue
+                    log("تعذر تجاوز صفحة الدخول — راجع كود الطالب وكلمة المرور.")
+                    STATE["phase"] = "تعذر تسجيل الدخول — راجع البيانات"
+                    break
 
-                    # 3) استرداد محلي فوري إذا توقفت صفحة درس أو تعطّل خادم Gemini
-                    stalled_urls[cur_url] = stalled_urls.get(cur_url, 0) + 1
-                    if gemini_disabled or stalled_urls[cur_url] >= 2:
-                        if course_home_url and cur_url != course_home_url:
-                            log("[استرداد سريع] العودة لقائمة الفصول للانتقال للفصل التالي غير المكتمل...")
-                            await page.goto(course_home_url, wait_until="domcontentloaded", timeout=25000)
-                            await page.wait_for_timeout(1500)
-                            continue
-                        elif course_home_url and cur_url == course_home_url:
-                            log("اكتملت جميع الفصول غير المكتملة الظاهرة على قائمة الدورة.")
-                            STATE["phase"] = "اكتملت الجلسة بنجاح"
+                did_action = False
+
+                # مسار الثقافة المالية
+                if language == "finance":
+                    STATE["phase"] = f"الخطوة {step}: حل الثقافة المالية محلياً..."
+                    did_action = await handle_finance_platform(page, active_bank, tried_finance_clicks, finance_nav_clicks)
+
+                # مسار QUREO (بايثون / جافاسكريبت) بفصل واضح بين البوابة / الدورة / الفصل / الدرس
+                else:
+                    if "me-portal.qureo.education" in cur_url:
+                        STATE["phase"] = "فتح المنهج من بوابة QUREO..."
+                        did_action, page = await enter_qureo_portal_course(page, context, language)
+
+                    elif "/course/" in cur_url:
+                        STATE["phase"] = f"الخطوة {step}: فحص الفصول وتخطي المكتمل..."
+                        did_action = await navigate_qureo_course_page(page, completed_chapters)
+                        if not did_action:
+                            log("جميع الفصول الظاهرة على قائمة الدورة مكتملة (PERFECT)!")
+                            STATE["phase"] = "اكتملت جميع الفصول بنجاح"
                             STATE["progress"] = 100
                             break
-                        else:
-                            await page.wait_for_timeout(2000)
-                            continue
 
-                    # 4) احتياطي Gemini (مع قاطع تلقائي بعد خطأين لمنع أي تباطؤ)
-                    STATE["phase"] = f"الخطوة {step}: تحليل احتياطي سريع..."
-                    try:
-                        img_bytes = await page.screenshot(type="jpeg", quality=55)
-                        img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-                        resp = await http_client.post(
-                            solver_api,
-                            json={
-                                "image_b64": img_b64,
-                                "page_text": page_text[:2500],
-                                "url": cur_url,
-                                "subject": subject,
-                                "language": language,
-                                "year": cfg.get("year", ""),
-                                "track": cfg.get("track", ""),
-                                "step": step,
-                            },
+                    elif "/chapter/" in cur_url and not any(seg in cur_url for seg in ("/lecture/", "/exam/", "/review/", "/question/", "/challenge/", "/test/")):
+                        STATE["phase"] = f"الخطوة {step}: تخطي الدروس المكتملة وفتح أول درس غير محلول..."
+                        did_action = await navigate_qureo_chapter_page(page, course_home_url, completed_chapters, finished_lessons)
+
+                    elif any(seg in cur_url for seg in ("/lecture/", "/exam/", "/review/", "/question/", "/challenge/", "/test/")):
+                        STATE["phase"] = f"الخطوة {step}: حل الدرس الفعلي من {bank_tag}..."
+                        did_action = await handle_qureo_active_lesson(
+                            page, active_bank, bank_tag,
+                            tried_per_editor, solved_editors, clicked_y_btns,
+                            finished_lessons, course_home_url, logged_lessons,
                         )
-                        if resp.status_code != 200:
-                            gemini_errors_total += 1
-                            if gemini_errors_total >= 2:
-                                gemini_disabled = True
-                                log("[وضع محلي 100%] تم تعطيل خادم Gemini مؤقتاً لوجود خطأ 500 — استمرار العمل بأقصى سرعة محلياً.")
-                            continue
-                        res_json = resp.json()
-                    except Exception:
-                        gemini_errors_total += 1
-                        if gemini_errors_total >= 2:
-                            gemini_disabled = True
-                            log("[وضع محلي 100%] التحول التلقائي للوضع المحلي الكامل لسرعة التنفيذ.")
-                        continue
+                    else:
+                        if course_home_url:
+                            await page.goto(course_home_url, wait_until="domcontentloaded", timeout=30000)
+                            await page.wait_for_timeout(1000)
+                            did_action = True
 
-                    if not res_json.get("ok"):
-                        gemini_errors_total += 1
-                        if gemini_errors_total >= 2:
-                            gemini_disabled = True
-                        continue
-
-                    decision = res_json["decision"]
-                    action = decision.get("action", "wait")
-                    log(f"[خطوة {step}] {decision.get('thought', '')} ({action})")
+                if did_action:
+                    idle_streak = 0
                     STATE["steps_done"] = step
-                    STATE["progress"] = min(98, 20 + int(step * 78 / max_steps))
-                    if action == "done":
+                    STATE["progress"] = min(98, 18 + int(step * 80 / max_steps))
+                else:
+                    idle_streak += 1
+                    await page.wait_for_timeout(1200)
+                    if idle_streak >= 4:
+                        log("اكتملت المهام المتاحة في هذه الجلسة.")
                         STATE["phase"] = "اكتملت الجلسة بنجاح"
                         STATE["progress"] = 100
                         break
-                    await execute_action(page, decision)
 
             if not STATE["stop_requested"] and STATE["progress"] < 100:
                 STATE["phase"] = "اكتملت الدورة الحالية بنجاح"
                 STATE["progress"] = 100
-                log("انتهت الدورة الحالية بنجاح (يمكنك البدء مرة أخرى للاستكمال).")
+                log("انتهت الدورة الحالية (يمكنك البدء مرة أخرى للاستكمال).")
 
     except Exception as e:
         log(f"خطأ أثناء التشغيل: {str(e)}")
