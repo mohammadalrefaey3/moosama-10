@@ -104,3 +104,555 @@ def detect_lesson_num(text: str, url: str = "") -> int:
         if m:
             num = int(m.group(1))
             if 1 <= num <= 40:
+                return num
+    for prefix in ("الدرس", "السؤال", "التدريب"):
+        for word, num in ARABIC_ORDINALS:
+            if f"{prefix} {word}" in combined:
+                return num
+    return 0
+
+
+def load_python_bank():
+    if not os.path.exists(BANK_FILE):
+        return []
+    try:
+        with open(BANK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def tokenize(text: str):
+    return set(re.findall(r"[a-zA-Z0-9\u0621-\u064A]{2,}", text.lower()))
+
+
+def find_local_python_solution(bank: list, page_text: str, url: str, tried_ids: set):
+    if not bank:
+        return None
+    cur_lvl = detect_level_num(page_text, url)
+    cur_lesson = detect_lesson_num(page_text, url)
+    page_tokens = tokenize(page_text[:2200])
+    quoted_strings = set(re.findall(r'["\']([^"\']{2,40})["\']', page_text))
+
+    best_item = None
+    best_score = -1
+
+    for item in bank:
+        if item.get("id") in tried_ids:
+            continue
+        score = 0
+        if cur_lvl and item.get("level") == cur_lvl:
+            score += 50
+        elif cur_lvl and item.get("level") and item.get("level") != cur_lvl:
+            continue
+
+        if cur_lesson and item.get("lesson") == cur_lesson:
+            score += 30
+        if item.get("is_answer"):
+            score += 10
+
+        code_txt = item.get("code", "")
+        for qs in quoted_strings:
+            if qs in code_txt:
+                score += 25
+
+        item_tokens = tokenize(item.get("title", ""))
+        overlap = len(page_tokens & item_tokens)
+        score += min(overlap * 3, 25)
+
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item and best_score >= 50:
+        return best_item
+    return None
+
+
+async def has_code_editor(page):
+    selectors = [
+        ".monaco-editor",
+        ".CodeMirror",
+        ".ace_editor",
+        "textarea",
+        "[contenteditable='true']",
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0 and await loc.is_visible(timeout=800):
+                return sel
+        except Exception:
+            pass
+    return None
+
+
+async def inject_code_and_run(page, editor_sel: str, code: str):
+    loc = page.locator(editor_sel).first
+    await loc.click(timeout=3000)
+    await page.wait_for_timeout(300)
+    await page.keyboard.press("Control+A")
+    await page.keyboard.press("Backspace")
+    await page.keyboard.insert_text(code)
+    await page.wait_for_timeout(700)
+
+    run_labels = ["تشغيل", "تحقق", "إرسال", "تأكيد", "اختبار", "Run", "Check", "Submit", "Execute", "حفظ"]
+    for label in run_labels:
+        try:
+            btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
+            if await btn.count() > 0 and await btn.is_visible(timeout=700):
+                await btn.click(timeout=2500)
+                log(f"تم الضغط على زر ({label}) لتشغيل وفحص الكود.")
+                await page.wait_for_timeout(3500)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def try_click_next_button(page):
+    next_labels = ["الدرس التالي", "التالي", "متابعة", "المتابعة", "Next", "Continue"]
+    for label in next_labels:
+        try:
+            btn = page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).first
+            if await btn.count() > 0 and await btn.is_visible(timeout=600) and await btn.is_enabled():
+                await btn.click(timeout=2500)
+                log(f"تم الضغط تلقائياً على زر ({label}).")
+                await page.wait_for_timeout(2500)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+FORBIDDEN_NAV = (
+    "خروج", "تسجيل الخروج", "logout", "sign out", "log out",
+    "tofas", "توفاس", "sprix portal", "رجوع", "back", "إلغاء", "cancel",
+    "privacy", "terms", "الخصوصية", "الشروط", "تغيير اللغة", "language",
+    "نسيت كلمة", "forgot", "إنشاء حساب", "register", "sign up",
+)
+
+
+async def try_local_qureo_navigate(page, context, language: str, nav_clicks: dict, logged_urls: set):
+    cur_url = page.url
+    try:
+        items = await page.evaluate("""() => {
+            const els = Array.from(document.querySelectorAll('a, button, [role="button"], [onclick]'));
+            const out = [];
+            for (let i = 0; i < els.length; i++) {
+                const el = els[i];
+                const r = el.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12) continue;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                const href = el.getAttribute('href') || '';
+                if (!txt && !href) continue;
+                out.push({
+                    txt: txt.slice(0, 90),
+                    href: href.slice(0, 180),
+                    x: Math.round(r.left + r.width / 2),
+                    y: Math.round(r.top + r.height / 2)
+                });
+            }
+            return out;
+        }""")
+    except Exception:
+        items = []
+
+    if cur_url not in logged_urls:
+        logged_urls.add(cur_url)
+        try:
+            snippet = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
+        except Exception:
+            snippet = ""
+        labels = [it["txt"] or it["href"] for it in items[:8]]
+        log(f"[تشخيص الصفحة] {cur_url} | عناصر: {len(items)} | أزرار: {labels} | نص: {snippet}")
+
+    best = None
+    best_score = 0
+
+    for it in items:
+        txt = it["txt"]
+        href = it["href"]
+        low = f"{txt} {href}".lower()
+
+        if any(bad in low for bad in FORBIDDEN_NAV):
+            continue
+
+        key = (cur_url, txt or href)
+        if nav_clicks.get(key, 0) >= 2:
+            continue
+
+        score = 0
+        if language == "python" and ("python" in low or "بايثون" in low):
+            score += 120
+        elif language == "python" and ("javascript" in low or "جافاسكريبت" in low or "جافا سكريبت" in low):
+            continue
+
+        if any(k in low for k in (
+            "الدرس التالي", "ابدأ التعلم", "ابدأ الدرس", "متابعة التعلم", "استكمال",
+            "استمرار", "ابدأ الآن", "بدء", "ابدأ", "التالي", "متابعة",
+            "next", "continue", "resume", "start learning", "start", "enter", "play",
+            "موافق", "حسناً", "حسنا", "فهمت", "ok", "got it", "close", "إغلاق",
+            "الدخول إلى", "الانتقال إلى", "قائمة الدروس", "الدروس", "المستوى", "level", "lesson", "chapter",
+        )):
+            score += 85
+
+        if any(k in href.lower() for k in ("qureo", "python", "lesson", "chapter", "level", "course", "stage", "learn")):
+            score += 55
+
+        if score > best_score:
+            best_score = score
+            best = it
+
+    if best and best_score >= 55:
+        key = (cur_url, best["txt"] or best["href"])
+        nav_clicks[key] = nav_clicks.get(key, 0) + 1
+        pages_before = len(context.pages)
+        log(f"[تصفح محلي] الضغط على: {best['txt'] or best['href']}")
+        await page.mouse.click(best["x"], best["y"])
+        await page.wait_for_timeout(3500)
+
+        # إذا فتح الزر تبويباً جديداً ننتقل إليه تلقائياً
+        if len(context.pages) > pages_before:
+            new_page = context.pages[-1]
+            try:
+                await new_page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            await new_page.wait_for_timeout(2500)
+            log(f"[تصفح محلي] تم الانتقال للتبويب الجديد: {new_page.url}")
+            return True, new_page
+
+        return True, page
+
+    return False, page
+
+
+async def try_auto_login(page, username: str, password: str):
+    log("جاري انتظار تحميل عناصر صفحة الدخول...")
+    try:
+        await page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(3000)
+
+    try:
+        body_preview = re.sub(r"\s+", " ", (await page.inner_text("body"))).strip()[:160]
+        inp_count = await page.locator("input").count()
+        btn_count = await page.locator("button").count()
+        log(f"تشخيص الدخول | حقول: {inp_count} | أزرار: {btn_count} | النص: {body_preview}")
+    except Exception:
+        pass
+
+    if await page.locator("input").count() == 0:
+        for txt in ("تسجيل الدخول", "دخول", "Login", "Sign in", "Log in", "Student"):
+            try:
+                b = page.get_by_text(txt, exact=False).first
+                if await b.count() > 0 and await b.is_visible(timeout=1200):
+                    await b.click(timeout=3000)
+                    log(f"تم الضغط على زر الدخول الأولي: {txt}")
+                    await page.wait_for_timeout(4000)
+                    break
+            except Exception:
+                pass
+
+    targets = [page] + list(page.frames)
+    for frame in targets:
+        try:
+            inputs = frame.locator("input:not([type='hidden']):not([type='checkbox']):not([type='radio'])")
+            cnt = await inputs.count()
+            if cnt == 0:
+                continue
+
+            pwd = frame.locator("input[type='password']").first
+            has_pwd = (await pwd.count() > 0)
+
+            user_input = frame.locator(
+                "input[type='text'], input[type='email'], input[type='tel'], input[name*='id' i], input[name*='user' i], input[name*='login' i], input:not([type])"
+            ).first
+
+            if await user_input.count() > 0:
+                await user_input.fill(username)
+                log("تم إدخال كود الطالب / اسم المستخدم.")
+            elif cnt >= 1:
+                await inputs.nth(0).fill(username)
+
+            if has_pwd:
+                await pwd.fill(password)
+                log("تم إدخال كلمة المرور.")
+            elif cnt >= 2:
+                await inputs.nth(1).fill(password)
+                log("تم إدخال كلمة المرور في الخانة الثانية.")
+            else:
+                await page.keyboard.press("Enter")
+                await page.wait_for_timeout(3500)
+                pwd2 = frame.locator("input[type='password']").first
+                if await pwd2.count() > 0:
+                    await pwd2.fill(password)
+                    log("تم إدخال كلمة المرور في المرحلة الثانية.")
+
+            submit = frame.locator("button[type='submit'], input[type='submit'], button").filter(
+                has_text=re.compile(r"دخول|login|sign\s*in|submit|التالي|next", re.IGNORECASE)
+            ).first
+            if await submit.count() > 0 and await submit.is_visible(timeout=1500):
+                await submit.click(timeout=3000)
+            else:
+                await page.keyboard.press("Enter")
+
+            log("تم إرسال بيانات الدخول — جاري انتظار فتح الحساب...")
+            await page.wait_for_timeout(6000)
+            return
+        except Exception:
+            continue
+
+    log("لم يتم إكمال الدخول التلقائي؛ سيواصل البوت فحص الشاشة.")
+
+
+async def execute_action(page, decision: dict):
+    action = (decision.get("action") or "wait").lower()
+    target_text = (decision.get("target_text") or "").strip()
+    code_or_text = decision.get("code_or_text") or ""
+    submit_text = (decision.get("submit_text") or "").strip()
+
+    x_norm = int(decision.get("x_norm") or 500)
+    y_norm = int(decision.get("y_norm") or 500)
+    px = max(5, min(1275, int(x_norm * 1280 / 1000)))
+    py = max(5, min(795, int(y_norm * 800 / 1000)))
+
+    if action == "click":
+        clicked = False
+        if target_text:
+            try:
+                loc = page.get_by_text(target_text, exact=False).first
+                if await loc.is_visible(timeout=2000):
+                    await loc.click(timeout=3000)
+                    clicked = True
+            except Exception:
+                pass
+        if not clicked:
+            await page.mouse.click(px, py)
+        await page.wait_for_timeout(2500)
+
+    elif action == "type_code":
+        await page.mouse.click(px, py)
+        await page.wait_for_timeout(400)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Backspace")
+        await page.keyboard.insert_text(code_or_text)
+        await page.wait_for_timeout(800)
+        if submit_text:
+            try:
+                btn = page.get_by_text(submit_text, exact=False).first
+                if await btn.is_visible(timeout=2000):
+                    await btn.click(timeout=3000)
+            except Exception:
+                pass
+        await page.wait_for_timeout(3000)
+
+    elif action == "type_input":
+        await page.mouse.click(px, py)
+        await page.wait_for_timeout(300)
+        await page.keyboard.press("Control+A")
+        await page.keyboard.insert_text(code_or_text)
+        if submit_text:
+            try:
+                btn = page.get_by_text(submit_text, exact=False).first
+                if await btn.is_visible(timeout=2000):
+                    await btn.click(timeout=3000)
+            except Exception:
+                await page.keyboard.press("Enter")
+        await page.wait_for_timeout(2500)
+
+    elif action == "scroll":
+        await page.mouse.wheel(0, 500)
+        await page.wait_for_timeout(1500)
+
+    elif action == "wait":
+        await page.wait_for_timeout(3500)
+
+
+async def run_automation(cfg: dict):
+    STATE["running"] = True
+    STATE["stop_requested"] = False
+    STATE["steps_done"] = 0
+    STATE["progress"] = 5
+    STATE["logs"] = []
+
+    language = cfg.get("language", "python")
+    subject = cfg.get("subject", "البرمجة — بايثون")
+    solver_api = cfg.get("solver_api", "https://moosama-10.vercel.app/api/solve")
+    target_url = (
+        "https://egy.app.spx-learning-square.com/login"
+        if language == "finance"
+        else "https://me-portal.qureo.education/"
+    )
+
+    python_bank = load_python_bank() if language == "python" else []
+    if language == "python":
+        log(f"قاعدة إجابات بايثون المحلية: تم تحميل {len(python_bank)} كود جاهز (بدون استهلاك API).")
+
+    STATE["current_url"] = target_url
+    STATE["phase"] = f"جاري فتح المنصة ({subject})..."
+    log(f"بدء التشغيل التلقائي | {cfg.get('year')} | {cfg.get('track')} | {subject}")
+
+    browser = None
+    tried_per_url = {}
+    nav_clicks = {}
+    logged_urls = set()
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+            )
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                locale="ar-EG",
+            )
+            page = await context.new_page()
+
+            log(f"فتح الرابط: {target_url}")
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+            STATE["current_url"] = page.url
+            STATE["progress"] = 15
+
+            await try_auto_login(page, cfg.get("username", ""), cfg.get("password", ""))
+            if len(context.pages) > 1:
+                page = context.pages[-1]
+            STATE["current_url"] = page.url
+            STATE["progress"] = 25
+
+            max_steps = 80
+            async with httpx.AsyncClient(timeout=50.0) as http_client:
+                for step in range(1, max_steps + 1):
+                    if STATE["stop_requested"]:
+                        log("تم إيقاف الجلسة بناءً على طلبك.")
+                        STATE["phase"] = "تم الإيقاف يدوياً"
+                        break
+
+                    if context.pages and context.pages[-1] != page:
+                        page = context.pages[-1]
+
+                    cur_url = page.url
+                    STATE["current_url"] = cur_url
+                    try:
+                        page_text = await page.inner_text("body")
+                    except Exception:
+                        page_text = ""
+
+                    # 1) إذا ظهر محرر أكواد: حل فوري من قاعدة الـ 613 كوداً المحلية
+                    if language == "python" and python_bank:
+                        editor_sel = await has_code_editor(page)
+                        if editor_sel:
+                            tried_ids = tried_per_url.setdefault(cur_url, set())
+                            match = find_local_python_solution(python_bank, page_text, cur_url, tried_ids)
+                            if match:
+                                tried_ids.add(match["id"])
+                                STATE["phase"] = f"الخطوة {step}: حل فوري من قاعدة بايثون (المستوى {match['level']})..."
+                                log(f"[بنك بايثون] مطابقة المستوى {match['level']} - الدرس {match['lesson']} | كتابة الكود محلياً.")
+                                await inject_code_and_run(page, editor_sel, match["code"])
+                                await try_click_next_button(page)
+                                STATE["steps_done"] = step
+                                STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+                                continue
+
+                    # 2) تصفح محلي ذكي بدون استدعاء Gemini AI (يتعامل مع الداشبورد والأزرار والتبويبات الجديدة)
+                    nav_done, page = await try_local_qureo_navigate(page, context, language, nav_clicks, logged_urls)
+                    if nav_done:
+                        STATE["phase"] = f"الخطوة {step}: التنقل التلقائي داخل المنصة..."
+                        STATE["steps_done"] = step
+                        STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+                        continue
+
+                    # 3) الاحتياطي الأخير: استدعاء Gemini AI فقط إذا لم يجد التصفح المحلي أي زر معروف
+                    STATE["phase"] = f"الخطوة {step}: تحليل الشاشة بواسطة Gemini AI..."
+                    img_bytes = await page.screenshot(type="jpeg", quality=65)
+                    img_b64 = base64.b64encode(img_bytes).decode("utf-8")
+
+                    resp = await http_client.post(
+                        solver_api,
+                        json={
+                            "image_b64": img_b64,
+                            "page_text": page_text[:3500],
+                            "url": cur_url,
+                            "subject": subject,
+                            "language": language,
+                            "year": cfg.get("year", ""),
+                            "track": cfg.get("track", ""),
+                            "step": step,
+                        },
+                    )
+                    res_json = resp.json()
+                    if not res_json.get("ok"):
+                        err_txt = str(res_json.get("error", ""))
+                        log(f"تنبيه مؤقت من Gemini: {err_txt[:140]}")
+                        await page.wait_for_timeout(5000)
+                        continue
+
+                    decision = res_json["decision"]
+                    thought = decision.get("thought", "")
+                    action = decision.get("action", "wait")
+
+                    log(f"[خطوة {step}] {thought} ({action})")
+                    STATE["steps_done"] = step
+                    STATE["progress"] = min(95, 25 + int(step * 70 / max_steps))
+
+                    if action == "done":
+                        STATE["phase"] = "اكتملت الجلسة بنجاح"
+                        STATE["progress"] = 100
+                        log("أنهى البوت المهام المتاحة.")
+                        break
+
+                    await execute_action(page, decision)
+
+            if not STATE["stop_requested"] and STATE["progress"] < 100:
+                STATE["phase"] = "اكتملت الدورة الحالية"
+                STATE["progress"] = 100
+                log("انتهت الدورة الحالية (يمكنك البدء مرة أخرى للاستكمال).")
+
+    except Exception as e:
+        log(f"خطأ أثناء التشغيل: {str(e)}")
+        STATE["phase"] = "توقفت الجلسة بسبب خطأ — راجع السجل"
+    finally:
+        if browser:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        STATE["running"] = False
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "python_bank_count": len(load_python_bank())}
+
+
+@app.get("/status")
+async def status():
+    return STATE
+
+
+@app.post("/start")
+async def start(req: Request):
+    global ACTIVE_TASK
+    if STATE["running"]:
+        return {"ok": False, "message": "توجد جلسة تعمل بالفعل!"}
+    cfg = await req.json()
+    ACTIVE_TASK = asyncio.create_task(run_automation(cfg))
+    return {"ok": True}
+
+
+@app.post("/stop")
+async def stop():
+    STATE["stop_requested"] = True
+    log("تم استلام أمر الإيقاف...")
+    return {"ok": True}
